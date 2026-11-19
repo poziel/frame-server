@@ -39,6 +39,12 @@ class FakeClient:
     async def interrupt(self):
         pass
 
+    async def set_permission_mode(self, mode):
+        assert self.owner == asyncio.current_task()
+        if getattr(self, "reject_mode", False):
+            raise ValueError("Provider declined mode")
+        self.options.permission_mode = mode
+
 
 SDK = SimpleNamespace(ClaudeSDKClient=FakeClient,
                       ClaudeAgentOptions=lambda **kw: SimpleNamespace(**kw),
@@ -48,6 +54,38 @@ SDK = SimpleNamespace(ClaudeSDKClient=FakeClient,
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_permission_modes_are_opt_in_and_confirmed_by_the_sdk(self):
+        self.assertIsNone(await self.bridge.dispatch("session/permissions", {"sessionId": self.s.id}))
+        info = await self.bridge.create({"cwd": ".", "enablePermissionModes": True})
+        params = {"sessionId": info["id"]}
+        client = self.bridge.sessions[info["id"]].client
+        advertised = await self.bridge.dispatch("session/permissions", params)
+        self.assertEqual(advertised["activeMode"], "default")
+        self.assertEqual([mode["id"] for mode in advertised["modes"]], ["default", "acceptEdits"])
+        with self.assertRaises(ValueError):
+            await self.bridge.dispatch("session/setPermissionMode", {**params, "mode": "bypassPermissions"})
+        updated = await self.bridge.dispatch("session/setPermissionMode", {**params, "mode": "acceptEdits"})
+        self.assertEqual(updated, {"activeMode": "acceptEdits"})
+        self.assertEqual(client.options.permission_mode, "acceptEdits")
+        client.reject_mode = True
+        with self.assertRaises(ValueError):
+            await self.bridge.dispatch("session/setPermissionMode", {**params, "mode": "default"})
+        self.assertEqual((await self.bridge.dispatch("session/permissions", params))["activeMode"], "acceptEdits")
+
+    async def test_app_only_permissions_cannot_be_elevated(self):
+        info = await self.bridge.create({"cwd": ".", "appToolsOnly": True, "enablePermissionModes": True})
+        self.assertIsNone(await self.bridge.dispatch("session/permissions", {"sessionId": info["id"]}))
+        with self.assertRaises(ValueError):
+            await self.bridge.dispatch("session/setPermissionMode", {"sessionId": info["id"], "mode": "acceptEdits"})
+
+    async def test_cancel_queued_send_retains_turn_id(self):
+        result = asyncio.get_running_loop().create_future()
+        self.s.queue.put_nowait((self.bridge.send, ("queued", "test prompt"), result))
+        await self.bridge.cancel(self.s)
+        self.assertTrue(result.done())
+        self.assertEqual(self.normalized("completed")[0]["turnId"], "queued")
+        self.assertEqual(self.normalized("completed")[0]["status"], "cancelled")
+
     async def test_images_are_sent_as_sdk_user_content(self):
         content = [{"type":"text","text":"Reference"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"cG5n"}}]
         await self.bridge.dispatch("turn/send", {"sessionId":self.s.id,"turnId":"image-turn","text":"Reference","content":content})

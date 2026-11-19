@@ -49,6 +49,9 @@ pub struct ConnectorConfig {
     /// Restrict model tools to host-supplied MCP servers. Never user-overridable in an embedded host.
     #[serde(default)]
     pub app_tools_only: bool,
+    /// Allow supported provider-native modes within this host's session policy.
+    #[serde(default)]
+    pub enable_session_permission_modes: bool,
     /// Exact unqualified tool names exposed by each owned MCP server.
     #[serde(default)]
     pub app_tool_names: Vec<String>,
@@ -306,6 +309,14 @@ pub trait AgentConnector: Send + Sync {
     async fn list_models(&self, _session: &str) -> Result<Vec<AgentModel>> {
         Err(AgentError::Unsupported("model catalog".into()))
     }
+    /// Report modes the session currently supports and is authorized to select.
+    async fn permission_modes(&self, _session: &str) -> Option<SessionPermissions> {
+        None
+    }
+    /// Confirm a mode only after the provider has accepted it.
+    async fn set_permission_mode(&self, _session: &str, _mode: &str) -> Result<String> {
+        Err(AgentError::Unsupported("session permission modes".into()))
+    }
     async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
         Err(AgentError::Unsupported("provider-wide history".into()))
     }
@@ -318,6 +329,23 @@ pub trait AgentConnector: Send + Sync {
     ) -> Result<()>;
     async fn cancel(&self, session: &str) -> Result<()>;
     async fn dispose(&self) -> Result<()>;
+}
+
+/// One provider-native permission choice authorized for an existing session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionMode {
+    pub id: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Provider-confirmed mode and the choices exposed to its host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPermissions {
+    pub active_mode: String,
+    pub modes: Vec<PermissionMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

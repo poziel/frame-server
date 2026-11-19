@@ -201,3 +201,59 @@ async fn codex_disconnect_fails_active_send() {
 async fn claude_disconnect_fails_active_send() {
     exercise(Provider::Claude, "disconnect").await;
 }
+
+#[tokio::test]
+async fn claude_unconfirmed_mode_blocks_turns() {
+    let python: PathBuf = std::env::var_os("FRAME_TEST_PYTHON")
+        .unwrap_or_else(|| "python".into())
+        .into();
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/provider_peer.py");
+    let connector = ClaudeConnector::new(ConnectorConfig {
+        python: Some(python),
+        args: vec![
+            "-u".into(),
+            fixture.to_string_lossy().into_owned(),
+            "claude".into(),
+            "unconfirmed-mode".into(),
+        ],
+        enable_session_permission_modes: true,
+        ..Default::default()
+    });
+    let session = connector
+        .create_session(SessionOptions {
+            cwd: "test-workspace".into(),
+            model: None,
+            system_prompt: None,
+            resume_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        connector
+            .permission_modes(&session.id)
+            .await
+            .unwrap()
+            .active_mode,
+        "default"
+    );
+    assert!(connector
+        .set_permission_mode(&session.id, "acceptEdits")
+        .await
+        .is_err());
+    assert!(connector.permission_modes(&session.id).await.is_none());
+    let (sink, _) = mpsc::unbounded_channel();
+    let error = connector
+        .send(
+            &session.id,
+            Prompt {
+                turn_id: "turn".into(),
+                text: "test".into(),
+                images: vec![],
+            },
+            sink,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("permission mode is unconfirmed"));
+    connector.dispose().await.unwrap();
+}

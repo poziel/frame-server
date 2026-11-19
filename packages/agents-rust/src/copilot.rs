@@ -1,11 +1,11 @@
 //! Explicit GitHub Copilot SDK adapter. No runtime is started until a host operation.
 use crate::types::*;
 use async_trait::async_trait;
-use futures_util::FutureExt;
-use github_copilot_sdk::{
+use copilot_sdk::{
     self as sdk,
     handler::{PermissionHandler, PermissionResult, UserInputHandler, UserInputResponse},
 };
+use futures_util::FutureExt;
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
@@ -110,6 +110,7 @@ impl UserInputHandler for Handlers {
     async fn handle(
         &self,
         session: sdk::SessionId,
+        _request: Option<sdk::RequestId>,
         text: String,
         choices: Option<Vec<String>>,
         allow: Option<bool>,
@@ -206,22 +207,28 @@ impl CopilotConnector {
         }
     }
     fn client_options(&self) -> sdk::ClientOptions {
-        let mut options = sdk::ClientOptions::default();
-        options.program = sdk::CliProgram::Path(
-            self.config
-                .executable
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("copilot")),
-        );
-        options.transport = sdk::Transport::Stdio;
-        options.extra_args = self.config.args.clone();
-        options.env = self
-            .config
-            .env
-            .iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect();
-        options
+        let process = sdk::SpawnedProcessOptions {
+            program: sdk::CliProgram::Path(
+                self.config
+                    .executable
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("copilot")),
+            ),
+            args: self.config.args.iter().map(Into::into).collect(),
+            env: (!self.config.env.is_empty()).then(|| {
+                std::env::vars_os()
+                    .chain(
+                        self.config
+                            .env
+                            .iter()
+                            .map(|(key, value)| (key.into(), value.into())),
+                    )
+                    .collect()
+            }),
+            ..Default::default()
+        };
+        sdk::ClientOptions::new(sdk::ClientMode::CodingAgent)
+            .with_runtime(sdk::RuntimeConnection::for_spawned_stdio(process))
     }
     async fn client(&self) -> Result<sdk::Client> {
         let _guard = self.lifecycle.lock().await;
@@ -291,39 +298,42 @@ impl AgentConnector for CopilotConnector {
                 .with_mode("append")
                 .with_content(s)
         });
+        let events = sdk::SessionEventOptions::default().with_streaming(true);
+        let permissions =
+            sdk::SessionPermissionOptions::default().with_on_request(handlers.clone());
+        let interaction =
+            sdk::SessionInteractionOptions::default().with_on_user_input_request(handlers);
+        let mut tools = sdk::SessionToolOptions::default();
+        if self.config.app_tools_only {
+            tools = tools.with_available_tools(self.config.app_mcp_tool_filter());
+        }
+        let mut mcp = sdk::SessionMcpOptions::default();
+        if !self.config.mcp_servers.is_empty() {
+            mcp = mcp.with_servers(serde_json::from_value(
+                self.config.mcp_configuration(Provider::Copilot),
+            )?);
+        }
         let session = if let Some(id) = &options.resume_id {
-            let mut config = sdk::ResumeSessionConfig::new(sdk::SessionId::new(id))
-                .with_streaming(true)
-                .with_working_directory(&options.cwd)
-                .with_permission_handler(handlers.clone())
-                .with_user_input_handler(handlers.clone());
-            if self.config.app_tools_only {
-                config.available_tools = Some(self.config.app_mcp_tool_filter());
-            }
+            let mut config = sdk::ResumeSessionOptions::new(sdk::SessionId::new(id));
+            config.events = events;
+            config.permissions = permissions;
+            config.interaction = interaction;
+            config.tools = tools;
+            config.mcp = mcp;
+            config.working_directory = Some(PathBuf::from(&options.cwd));
             config.model = options.model;
             config.system_message = system;
-            if !self.config.mcp_servers.is_empty() {
-                config.mcp_servers = Some(serde_json::from_value(
-                    self.config.mcp_configuration(Provider::Copilot),
-                )?);
-            }
             client.resume_session(config).await.map_err(sdk_error)?
         } else {
-            let mut config = sdk::SessionConfig::default()
-                .with_streaming(true)
-                .with_working_directory(&options.cwd)
-                .with_permission_handler(handlers.clone())
-                .with_user_input_handler(handlers);
-            if self.config.app_tools_only {
-                config.available_tools = Some(self.config.app_mcp_tool_filter());
-            }
+            let mut config = sdk::CreateSessionOptions::default();
+            config.events = events;
+            config.permissions = permissions;
+            config.interaction = interaction;
+            config.tools = tools;
+            config.mcp = mcp;
+            config.working_directory = Some(PathBuf::from(&options.cwd));
             config.model = options.model;
             config.system_message = system;
-            if !self.config.mcp_servers.is_empty() {
-                config.mcp_servers = Some(serde_json::from_value(
-                    self.config.mcp_configuration(Provider::Copilot),
-                )?);
-            }
             client.create_session(config).await.map_err(sdk_error)?
         };
         if self.disposed.load(Ordering::SeqCst) {
@@ -772,6 +782,7 @@ mod tests {
             UserInputHandler::handle(
                 &handlers,
                 sdk::SessionId::new("s"),
+                None,
                 "Pick".into(),
                 Some(vec!["A".into()]),
                 Some(false),

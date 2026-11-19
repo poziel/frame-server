@@ -44,6 +44,21 @@ for line in sys.stdin:
             assert p == {}
         initialized = True
         reply(request, {"resume": True, "listSessions": True, "approvals": True, "questions": True, "tools": True, "artifacts": False})
+    elif scenario == "unconfirmed-mode":
+        if method == "session/create":
+            assert p["enablePermissionModes"] is True
+            reply(request, {"id": "s1", "permissions": {"activeMode": "default", "modes": [
+                {"id": "default", "label": "Default"},
+                {"id": "acceptEdits", "label": "Accept edits"},
+            ]}})
+        elif method == "session/setPermissionMode":
+            assert p == {"sessionId": "s1", "mode": "acceptEdits"}
+            out({"id": request["id"], "error": {"message": "Confirmation unavailable"}})
+        elif method == "shutdown":
+            reply(request, None)
+            break
+        else:
+            raise AssertionError(f"Unexpected unconfirmed-mode request: {method}")
     elif method == "initialized":
         assert provider == "codex" and initialized and p == {}
         initialized = "notified"
@@ -53,7 +68,7 @@ for line in sys.stdin:
         resume = created == 2
         sid = "resumed" if resume else "s1"
         if provider == "codex":
-            expected = {"cwd": "test-workspace", "approvalPolicy": "on-request", "sandbox": "read-only", "model": "test-model", "developerInstructions": "test-system"}
+            expected = {"cwd": "test-workspace", "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": "read-only", "model": "test-model", "developerInstructions": "test-system"}
             if resume:
                 expected.update(threadId="resumed", excludeTurns=True)
             assert method == ("thread/resume" if resume else "thread/start")
@@ -75,7 +90,9 @@ for line in sys.stdin:
         if provider == "codex":
             inputs = [{"type":"text","text":"test prompt"}]
             if scenario == "images": inputs.append({"type":"localImage","path":"/references/image.png"})
-            assert p == {"threadId": "s1", "input": inputs}, p
+            assert p == {"threadId": "s1", "input": inputs, "approvalPolicy": "on-request",
+                         "approvalsReviewer": "user",
+                         "sandboxPolicy": {"type": "readOnly", "networkAccess": False}}, p
             reply(request, {"turn": {"id": "native-turn"}})
             out({"method": "item/agentMessage/delta", "params": {"threadId": "other", "turnId": "native-turn", "itemId": "bad", "delta": "LEAK"}})
             out({"method": "item/agentMessage/delta", "params": {"threadId": "s1", "turnId": "old-turn", "itemId": "bad", "delta": "STALE"}})

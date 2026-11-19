@@ -33,6 +33,9 @@ class Session:
     pending: dict = field(default_factory=dict)
     allowed_mcp: tuple = ()
     app_tools_only: bool = False
+    switch_modes: bool = False
+    permission_mode: str = "default"
+    command_active: bool = False
     completed: bool = False
     cancelled: bool = False
     closed: bool = False
@@ -167,12 +170,25 @@ class Bridge:
         if not options.get("resumeId"):
             kwargs["session_id"] = sid
         s.client = sdk.ClaudeSDKClient(options=sdk.ClaudeAgentOptions(**kwargs))
+        s.switch_modes = (bool(options.get("enablePermissionModes")) and not s.app_tools_only
+                          and callable(getattr(s.client, "set_permission_mode", None)))
         self.sessions[sid] = s
         s.queue = asyncio.Queue()
         ready = asyncio.get_running_loop().create_future()
         s.worker = asyncio.create_task(self.run_session(s, ready))
         await ready
-        return {"id": sid, "cwd": s.cwd, "title": None}
+        result = {"id": sid, "cwd": s.cwd, "title": None}
+        if s.switch_modes:
+            result["permissions"] = self.permission_modes(s)
+        return result
+
+    def permission_modes(self, s):
+        if not s.switch_modes:
+            return None
+        return {"activeMode": s.permission_mode, "modes": [
+            {"id": "default", "label": "Default", "description": "Use Claude's default tool approval policy."},
+            {"id": "acceptEdits", "label": "Accept edits", "description": "Allow file edits under Claude's edit policy. Other restricted tools still need approval."},
+        ]}
 
     async def run_session(self, s, ready):
         """Own connect/disconnect in one task (SDK/AnyIO task-group lifetime)."""
@@ -186,15 +202,20 @@ class Bridge:
                 command = await s.queue.get()
                 if command is None:
                     break
-                turn, text, result = command
+                operation, arguments, result = command
+                s.command_active = True
                 try:
-                    await self.send(s, turn, text)
+                    outcome = await operation(s, *arguments)
                     if not result.done():
-                        result.set_result(None)
+                        result.set_result(outcome)
                 except Exception as exc:
                     if not result.done():
-                        result.set_exception(exc)
+                        # A queued command's error must not expose the live worker frame.
+                        error = (ValueError(str(exc)) if isinstance(exc, ValueError)
+                                 else RuntimeError("Claude SDK operation failed"))
+                        result.set_exception(error)
                 finally:
+                    s.command_active = False
                     if not result.done():
                         result.set_result(None)
         except asyncio.CancelledError:
@@ -207,6 +228,20 @@ class Bridge:
             with contextlib.suppress(Exception):
                 await s.client.disconnect()
             s.closed = True
+
+    async def set_permission_mode(self, s, mode):
+        if not s.switch_modes or mode not in ("default", "acceptEdits"):
+            raise ValueError("Permission mode is not available for this Claude session")
+        await s.client.set_permission_mode(mode)
+        s.permission_mode = mode
+        return {"activeMode": mode}
+
+    async def enqueue(self, s, operation, *arguments):
+        if s.command_active or not s.queue.empty():
+            raise ValueError("Session already has an active operation")
+        result = asyncio.get_running_loop().create_future()
+        await s.queue.put((operation, arguments, result))
+        return await result
 
     async def send(self, s, turn, text):
         if s.task is not None:
@@ -243,7 +278,7 @@ class Bridge:
                         delta = event["delta"]
                         if delta.get("type") == "text_delta":
                             streamed.add(bid)
-                            self.event(s, "message", id=bid, text=delta["text"], phase="answer", delta=True)
+                            self.event(s, "message", id=bid, text=delta["text"], phase="final", delta=True)
                         elif delta.get("type") == "thinking_delta":
                             streamed.add(bid)
                             self.event(s, "thinking", id=bid, text=delta["thinking"], delta=True, finished=False)
@@ -261,7 +296,7 @@ class Bridge:
                         kind = b.get("type") or type(block).__name__
                         bid = f"{mid}:{i}"
                         if kind in ("text", "TextBlock") and bid not in streamed:
-                            self.event(s, "message", id=bid, text=b["text"], phase="answer", delta=False)
+                            self.event(s, "message", id=bid, text=b["text"], phase="final", delta=False)
                         elif kind in ("thinking", "ThinkingBlock") and bid not in streamed:
                             self.event(s, "thinking", id=bid, text=b["thinking"], delta=False, finished=True)
                         elif kind in ("tool_use", "ToolUseBlock"):
@@ -291,9 +326,11 @@ class Bridge:
         s.cancelled = True
         if s.task is None and s.queue is not None and not s.queue.empty():
             command = s.queue.get_nowait()
-            if command is not None:
-                turn, _text, result = command
-                s.turn, s.completed = turn, False
+            if command is None or command[0] != self.send:
+                s.queue.put_nowait(command)
+            else:
+                _, arguments, result = command
+                s.turn, s.completed = arguments[0], False
                 self.complete(s, "cancelled")
                 if not result.done():
                     result.set_result(None)
@@ -331,6 +368,7 @@ class Bridge:
         if method == "initialize":
             sdk = self.load_sdk()
             return {"resume": True, "listSessions": hasattr(sdk, "list_sessions"),
+                    "sessionPermissionModes": callable(getattr(sdk.ClaudeSDKClient, "set_permission_mode", None)),
                     "approvals": True, "questions": True, "tools": True, "artifacts": False}
         if method == "session/create":
             return await self.create(p)
@@ -349,12 +387,12 @@ class Bridge:
             raise ValueError("Session closed; create a resumed session to continue")
         if method == "models/list":
             return getattr(s, "models", [])
+        if method == "session/permissions":
+            return self.permission_modes(s)
+        if method == "session/setPermissionMode":
+            return await self.enqueue(s, self.set_permission_mode, p["mode"])
         if method == "turn/send":
-            if s.task or not s.queue.empty():
-                raise ValueError("Session already has an active turn")
-            result = asyncio.get_running_loop().create_future()
-            await s.queue.put((p["turnId"], p.get("content", p["text"]), result))
-            return await result
+            return await self.enqueue(s, self.send, p["turnId"], p.get("content", p["text"]))
         if method == "turn/cancel":
             return await self.cancel(s)
         if method == "interaction/respond":

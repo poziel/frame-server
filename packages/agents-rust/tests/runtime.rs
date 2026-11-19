@@ -19,6 +19,7 @@ struct Fake {
     release: Notify,
     cleaned: AtomicUsize,
     disposed: AtomicUsize,
+    permission_updates: std::sync::Mutex<HashMap<String, String>>,
 }
 #[async_trait]
 impl AgentConnector for Fake {
@@ -39,6 +40,32 @@ impl AgentConnector for Fake {
             title: Some("Test".into()),
             cwd: Some(options.cwd),
         })
+    }
+    async fn permission_modes(&self, session: &str) -> Option<SessionPermissions> {
+        Some(SessionPermissions {
+            active_mode: self
+                .permission_updates
+                .lock()
+                .unwrap()
+                .get(session)
+                .cloned()
+                .unwrap_or_else(|| "ask".into()),
+            modes: ["ask", "edit"]
+                .into_iter()
+                .map(|id| PermissionMode {
+                    id: id.into(),
+                    label: id.into(),
+                    description: None,
+                })
+                .collect(),
+        })
+    }
+    async fn set_permission_mode(&self, session: &str, mode: &str) -> Result<String> {
+        self.permission_updates
+            .lock()
+            .unwrap()
+            .insert(session.into(), mode.into());
+        Ok(mode.into())
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
         emit(
@@ -121,6 +148,81 @@ fn options(cwd: &std::path::Path) -> SessionOptions {
         system_prompt: None,
         resume_id: None,
     }
+}
+
+#[tokio::test]
+async fn permission_modes_are_scoped_to_a_live_idle_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Arc::new(
+        AgentRuntime::with_connectors(
+            RuntimeConfig::default(),
+            connectors(Arc::new(Fake::default())),
+        )
+        .await
+        .unwrap(),
+    );
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let created = runtime
+        .handle(
+            "session/create",
+            serde_json::json!({
+                "provider": "codex", "applicationId": "test", "cwd": dir.path(),
+            }),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    assert_eq!(created["permissions"]["activeMode"], "ask");
+    assert!(runtime.set_permission_mode(id, "full").await.is_err());
+    let sibling = runtime
+        .create_session(Provider::Codex, "test", options(dir.path()))
+        .await
+        .unwrap();
+    let reply = runtime
+        .handle(
+            "session/setPermissionMode",
+            serde_json::json!({
+                "sessionId": id, "mode": "edit",
+            }),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["activeMode"], "edit");
+    assert_eq!(
+        runtime
+            .permission_modes(&sibling.session_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .active_mode,
+        "ask"
+    );
+
+    let turn = tokio::spawn({
+        let runtime = runtime.clone();
+        let id = id.to_owned();
+        async move {
+            runtime
+                .send(
+                    &id,
+                    Prompt {
+                        turn_id: "active".into(),
+                        text: "wait".into(),
+                        images: vec![],
+                    },
+                    sink,
+                )
+                .await
+        }
+    });
+    events.recv().await.unwrap();
+    assert!(runtime.set_permission_mode(id, "ask").await.is_err());
+    runtime.close_session(id).await.unwrap();
+    turn.await.unwrap().unwrap();
+    assert!(runtime.set_permission_mode(id, "ask").await.is_err());
+    runtime.dispose().await.unwrap();
 }
 
 #[tokio::test]

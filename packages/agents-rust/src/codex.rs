@@ -313,8 +313,7 @@ impl AgentConnector for CodexConnector {
     }
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
         let rpc = self.connection().await?;
-        let mut params =
-            json!({"cwd":options.cwd,"approvalPolicy":"on-request","sandbox":"read-only"});
+        let mut params = json!({"cwd":options.cwd,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"read-only"});
         if !self.config.mcp_servers.is_empty() {
             params["config"] =
                 json!({"mcp_servers":self.config.mcp_configuration(Provider::Codex)});
@@ -426,7 +425,13 @@ impl AgentConnector for CodexConnector {
             let result = rpc
                 .request(
                     "turn/start",
-                    json!({"threadId":session,"input":prompt.parts(Provider::Codex)}),
+                    json!({
+    "threadId": session,
+    "input": prompt.parts(Provider::Codex),
+    "approvalPolicy": if self.config.app_tools_only { "never" } else { "on-request" },
+    "approvalsReviewer": "user",
+    "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
+}),
                 )
                 .await?;
             let turn = result["turn"]["id"]

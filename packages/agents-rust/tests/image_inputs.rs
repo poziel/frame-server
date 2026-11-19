@@ -28,7 +28,7 @@ fn image_inputs_preserve_visual_bytes_or_owned_paths_for_each_provider() {
         prompt.parts(Provider::Opencode)[1]["url"],
         "data:image/png;base64,cG5n"
     );
-    let attachment: github_copilot_sdk::Attachment =
+    let attachment: copilot_sdk::Attachment =
         serde_json::from_value(prompt.parts(Provider::Copilot)[1].clone()).unwrap();
     assert_eq!(
         serde_json::to_value(attachment).unwrap()["path"],

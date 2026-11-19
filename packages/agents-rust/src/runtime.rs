@@ -287,6 +287,45 @@ impl AgentRuntime {
             .cloned()
             .ok_or_else(|| AgentError::msg("Unknown or closed session handle"))
     }
+    /// Returns the provider-native choices for the currently live session.
+    pub async fn permission_modes(&self, id: &str) -> Result<Option<SessionPermissions>> {
+        let live = self.session(id).await?;
+        Ok(self
+            .connector(live.handle.provider)?
+            .permission_modes(&live.handle.provider_session_id)
+            .await)
+    }
+
+    /// Changes policy between turns and verifies the provider's acknowledgement.
+    pub async fn set_permission_mode(&self, id: &str, mode: &str) -> Result<String> {
+        let live = self.session(id).await?;
+        let active = live.active.lock().await;
+        self.session(id).await?;
+        if active.is_some() {
+            return Err(AgentError::msg(
+                "Cannot change permissions during an active turn",
+            ));
+        }
+        let connector = self.connector(live.handle.provider)?;
+        let session = &live.handle.provider_session_id;
+        let permissions = connector
+            .permission_modes(session)
+            .await
+            .ok_or_else(|| AgentError::Unsupported("session permission modes".into()))?;
+        if !permissions.modes.iter().any(|choice| choice.id == mode) {
+            return Err(AgentError::msg(
+                "Permission mode is not available for this session",
+            ));
+        }
+        let confirmed = connector.set_permission_mode(session, mode).await?;
+        if confirmed != mode {
+            return Err(AgentError::msg(
+                "Provider did not confirm requested permission mode",
+            ));
+        }
+        Ok(confirmed)
+    }
+
     pub async fn send(&self, id: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
         self.send_prepared(id, prompt, sink, |prompt| std::future::ready(Ok(prompt)))
             .await
@@ -311,6 +350,7 @@ impl AgentRuntime {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         {
             let mut active = live.active.lock().await;
+            self.session(id).await?;
             if active.is_some() {
                 return Err(AgentError::msg("A turn is already running in this session"));
             }
@@ -411,10 +451,11 @@ impl AgentRuntime {
     }
     pub async fn close_session(&self, id: &str) -> Result<()> {
         let live = self.session(id).await?;
-        if let Some(active) = live.active.lock().await.as_ref() {
+        let active = live.active.lock().await;
+        self.live.lock().await.remove(id);
+        if let Some(active) = active.as_ref() {
             let _ = active.cancel.send(true);
         }
-        self.live.lock().await.remove(id);
         Ok(())
     }
     pub async fn dispose(&self) -> Result<()> {
@@ -443,10 +484,24 @@ impl AgentRuntime {
             "session/create" => {
                 let provider: Provider = serde_json::from_value(params["provider"].clone())?;
                 let options: SessionOptions = serde_json::from_value(params.clone())?;
-                Ok(serde_json::to_value(
-                    self.create_session(provider, field(&params, "applicationId")?, options)
-                        .await?,
-                )?)
+                let handle = self
+                    .create_session(provider, field(&params, "applicationId")?, options)
+                    .await?;
+                let mut result = serde_json::to_value(&handle)?;
+                if let Some(permissions) = self
+                    .connector(provider)?
+                    .permission_modes(&handle.provider_session_id)
+                    .await
+                {
+                    result["permissions"] = serde_json::to_value(permissions)?;
+                }
+                Ok(result)
+            }
+            "session/setPermissionMode" => {
+                let active = self
+                    .set_permission_mode(field(&params, "sessionId")?, field(&params, "mode")?)
+                    .await?;
+                Ok(json!({"activeMode": active}))
             }
             "session/list" => {
                 let provider: Provider = serde_json::from_value(params["provider"].clone())?;

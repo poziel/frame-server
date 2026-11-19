@@ -104,7 +104,7 @@ requirements file.
 | `codex`    | Installed `codex` CLI with app-server support and host-managed credentials                     | `codex app-server`, bidirectional JSONL                    | Both                                                                           |
 | `claude`   | Python 3.10+, requirements below, and Claude SDK authentication configured by the host         | Python bridge using the official Claude Agent SDK          | Both; SDK history API must be available                                        |
 | `gemini`   | Installed Gemini CLI with ACP support and host-managed credentials                             | `gemini --acp`, ACP v1                                     | Resume only when the server advertises `loadSession`; no provider-wide listing |
-| `copilot`  | Installed `copilot` CLI compatible with the pinned official Rust SDK; host-managed credentials | Official Rust SDK 1.0.26 using explicit CLI path and stdio | Both                                                                           |
+| `copilot`  | Installed `copilot` CLI compatible with the pinned official Rust SDK; host-managed credentials | Official Rust SDK 2.0.1 using protocol 4 and an explicit CLI path | Both                                                                           |
 | `opencode` | An already running `opencode serve` instance                                                   | HTTP and `/event` SSE                                      | Both                                                                           |
 
 Claude requires an explicit Python package installation. From the repository root:
@@ -184,6 +184,18 @@ Notifications have `method: "event"` and `params` containing `sessionId`, `turnI
 Approval responses are `{ "type": "approval", "decision": "allow" }` or `"deny"`. Question responses are `{ "type": "answers", "answers": [{ "questionId": "...", "choiceIds": ["..."], "customText": "..." }] }`; omit custom text for an offered choice. `{ "type": "cancel" }` cancels an interaction. Offered choices and custom-answer permissions are validated before forwarding answers.
 
 Codex granular permission approval grants exactly the requested permission profile for the current turn; denial grants an empty profile. No connector automatically approves an interaction. Codex secret questions require a separate host UI and are rejected by this adapter.
+
+### Session permission modes
+
+The host can set `connectors.claude.enableSessionPermissionModes: true` to expose
+Claude's Default and Accept Edits modes to compatible clients. The SDK must
+support session mode changes. App-only sessions never advertise this capability.
+Other providers continue to use their configured policies.
+
+An enabled `session/create` response includes `permissions` with `activeMode` and
+`modes`. Call `session/setPermissionMode` with a live `sessionId` and an advertised
+`mode` while the session is idle. The response reports `activeMode` after the
+provider accepts the change. Tool approvals still belong to individual turns.
 
 ## Frame integration and boundaries
 

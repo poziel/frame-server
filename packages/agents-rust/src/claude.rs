@@ -1,15 +1,22 @@
 use crate::{rpc::RpcClient, types::*};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
+
+struct PermissionState {
+    advertised: SessionPermissions,
+    confirmed: bool,
+}
 
 pub struct ClaudeConnector {
     config: ConnectorConfig,
     rpc: OnceCell<Arc<RpcClient>>,
+    permissions: Mutex<HashMap<String, Arc<Mutex<PermissionState>>>>,
     disposed: AtomicBool,
 }
 impl ClaudeConnector {
@@ -17,6 +24,7 @@ impl ClaudeConnector {
         Self {
             config,
             rpc: OnceCell::new(),
+            permissions: Mutex::new(HashMap::new()),
             disposed: AtomicBool::new(false),
         }
     }
@@ -69,6 +77,9 @@ impl AgentConnector for ClaudeConnector {
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
         let mut params = serde_json::to_value(options)?;
         params["appToolsOnly"] = json!(self.config.app_tools_only);
+        if self.config.enable_session_permission_modes && !self.config.app_tools_only {
+            params["enablePermissionModes"] = json!(true);
+        }
         if !self.config.mcp_servers.is_empty() {
             params["mcpServers"] = self.config.mcp_configuration(Provider::Claude);
         }
@@ -77,7 +88,64 @@ impl AgentConnector for ClaudeConnector {
             .await?
             .request("session/create", params)
             .await?;
-        Ok(serde_json::from_value(value)?)
+        let info: SessionInfo = serde_json::from_value(value.clone())?;
+        if let (true, false, Ok(permissions)) = (
+            self.config.enable_session_permission_modes,
+            self.config.app_tools_only,
+            serde_json::from_value::<SessionPermissions>(value["permissions"].clone()),
+        ) {
+            self.permissions.lock().await.insert(
+                info.id.clone(),
+                Arc::new(Mutex::new(PermissionState {
+                    advertised: permissions,
+                    confirmed: true,
+                })),
+            );
+        }
+        Ok(info)
+    }
+    async fn permission_modes(&self, session: &str) -> Option<SessionPermissions> {
+        let permissions = self.permissions.lock().await.get(session).cloned()?;
+        let state = permissions.lock().await;
+        state.confirmed.then(|| state.advertised.clone())
+    }
+    async fn set_permission_mode(&self, session: &str, mode: &str) -> Result<String> {
+        let allowed = self
+            .permissions
+            .lock()
+            .await
+            .get(session)
+            .cloned()
+            .ok_or_else(|| AgentError::Unsupported("Claude session permission modes".into()))?;
+        let mut state = allowed.lock().await;
+        if !state
+            .advertised
+            .modes
+            .iter()
+            .any(|choice| choice.id == mode)
+        {
+            return Err(AgentError::msg(
+                "Permission mode is not available for this Claude session",
+            ));
+        }
+        // A lost acknowledgement cannot tell us whether the provider changed modes.
+        state.confirmed = false;
+        let value = self
+            .connection()
+            .await?
+            .request(
+                "session/setPermissionMode",
+                json!({"sessionId":session,"mode":mode}),
+            )
+            .await?;
+        if value["activeMode"] != mode {
+            return Err(AgentError::msg(
+                "Claude helper did not confirm a permission mode",
+            ));
+        }
+        state.advertised.active_mode = mode.into();
+        state.confirmed = true;
+        Ok(mode.into())
     }
     async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
         Ok(serde_json::from_value(
@@ -98,6 +166,14 @@ impl AgentConnector for ClaudeConnector {
         Ok(model_catalog(&result, "value", "displayName"))
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
+        let policy = self.permissions.lock().await.get(session).cloned();
+        if let Some(policy) = policy {
+            if !policy.lock().await.confirmed {
+                return Err(AgentError::msg(
+                    "Claude permission mode is unconfirmed; start a new session",
+                ));
+            }
+        }
         let rpc = self.connection().await?;
         let mut events = rpc.subscribe();
         let request = rpc.request_long("turn/send", {
