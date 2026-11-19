@@ -23,6 +23,9 @@ struct Fake {
     configured_turn: std::sync::Mutex<Option<TurnConfiguration>>,
     reject_mode: AtomicBool,
     closed: AtomicUsize,
+    hold_close: AtomicBool,
+    closing: Notify,
+    finish_close: Notify,
 }
 #[async_trait]
 impl AgentConnector for Fake {
@@ -155,6 +158,10 @@ impl AgentConnector for Fake {
     }
     async fn close_session(&self, _: &str) -> Result<()> {
         self.closed.fetch_add(1, Ordering::SeqCst);
+        if self.hold_close.load(Ordering::SeqCst) {
+            self.closing.notify_one();
+            self.finish_close.notified().await;
+        }
         Ok(())
     }
     async fn dispose(&self) -> Result<()> {
@@ -657,4 +664,68 @@ async fn initial_permission_rejection_does_not_leave_a_live_session() {
         .await
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn configured_resume_waits_for_native_close() {
+    use serde_json::json;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.hold_close.store(true, Ordering::SeqCst);
+    let config = serde_json::from_value(json!({"agentConfiguration":{"codex":{}}})).unwrap();
+    let runtime = Arc::new(
+        AgentRuntime::with_connectors(config, connectors(fake.clone()))
+            .await
+            .unwrap(),
+    );
+    let session = runtime
+        .create_session(Provider::Codex, "test", options(dir.path()))
+        .await
+        .unwrap();
+    let (sink, mut events) = mpsc::unbounded_channel();
+    let id = session.session_id.clone();
+    let sending = tokio::spawn({
+        let runtime = runtime.clone();
+        async move {
+            runtime
+                .send(
+                    &id,
+                    Prompt {
+                        text: "wait".into(),
+                        turn_id: "turn".into(),
+                        images: vec![],
+                    },
+                    sink,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    runtime.close_session(&session.session_id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), fake.closing.notified())
+        .await
+        .unwrap();
+    let mut resume = options(dir.path());
+    resume.resume_id = Some(session.provider_session_id.clone());
+    assert!(runtime
+        .create_session(Provider::Codex, "test", resume.clone())
+        .await
+        .is_err());
+    fake.finish_close.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), sending)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let resumed = runtime
+        .create_session(Provider::Codex, "test", resume)
+        .await
+        .unwrap();
+    assert_eq!(resumed.provider_session_id, session.provider_session_id);
+    assert_ne!(resumed.session_id, session.session_id);
 }

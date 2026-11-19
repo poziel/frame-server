@@ -53,6 +53,7 @@ struct Active {
 struct Live {
     handle: SessionHandle,
     active: Mutex<Option<Active>>,
+    closing: AtomicBool,
     model: Option<String>,
 }
 
@@ -393,6 +394,7 @@ impl AgentRuntime {
             Arc::new(Live {
                 handle: handle.clone(),
                 active: Mutex::new(None),
+                closing: AtomicBool::new(false),
                 model,
             }),
         );
@@ -456,6 +458,7 @@ impl AgentRuntime {
             .lock()
             .await
             .get(id)
+            .filter(|live| !live.closing.load(Ordering::Acquire))
             .cloned()
             .ok_or_else(|| AgentError::msg("Unknown or closed session handle"))
     }
@@ -637,8 +640,8 @@ impl AgentRuntime {
         });
         let mut active = live.active.lock().await;
         active.take();
-        if self.config.agent_configuration.is_some() && !self.live.lock().await.contains_key(id) {
-            let _ = connector.close_session(provider_id).await;
+        if live.closing.load(Ordering::Acquire) && !self.disposed.load(Ordering::Acquire) {
+            let _ = self.release_session(id, &live).await;
         }
         emit(&sink, id, turn, event);
         result
@@ -678,14 +681,26 @@ impl AgentRuntime {
     pub async fn close_session(&self, id: &str) -> Result<()> {
         let live = self.session(id).await?;
         let active = live.active.lock().await;
-        self.live.lock().await.remove(id);
+        self.session(id).await?;
+        let native_cleanup = self.config.agent_configuration.is_some();
+        if native_cleanup {
+            // Keep the provider ID reserved until its native resources have been released.
+            live.closing.store(true, Ordering::Release);
+        } else {
+            self.live.lock().await.remove(id);
+        }
         if let Some(active) = active.as_ref() {
             let _ = active.cancel.send(true);
-        } else if self.config.agent_configuration.is_some() {
-            self.connector(live.handle.provider)?
-                .close_session(&live.handle.provider_session_id)
-                .await?;
+        } else if native_cleanup {
+            self.release_session(id, &live).await?;
         }
+        Ok(())
+    }
+    async fn release_session(&self, id: &str, live: &Live) -> Result<()> {
+        self.connector(live.handle.provider)?
+            .close_session(&live.handle.provider_session_id)
+            .await?;
+        self.live.lock().await.remove(id);
         Ok(())
     }
     pub async fn dispose(&self) -> Result<()> {
