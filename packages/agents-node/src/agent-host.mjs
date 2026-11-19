@@ -1,7 +1,11 @@
-import {spawn} from 'node:child_process';
+import {execFile, spawn} from 'node:child_process';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
 
 const shutdownTimeoutMs = 20000;
 const terminationTimeoutMs = 5000;
+const windowsTreeTimeoutMs = 12000;
+const execute = promisify(execFile);
 
 /** Owns one Frame Server process and forwards its JSONL byte stream as text. */
 export class AgentHost {
@@ -36,6 +40,8 @@ export class AgentHost {
   static async start({executable = 'frame-agent-server', configPath, onStderr} = {}) {
     const args = configPath === undefined ? [] : ['--config', configPath];
     const child = spawn(executable, args, {
+      // POSIX descendants stay in the owned process group by default.
+      detached: process.platform !== 'win32',
       shell: false,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -81,13 +87,16 @@ export class AgentHost {
     this.#closed = true;
     this.#process.stdin.end();
     if (await exitsWithin(this.#completion, shutdownTimeoutMs)) return;
-    this.#process.kill('SIGKILL');
+    const terminationError = await terminateProcessTree(this.#process);
     if (!(await exitsWithin(this.#completion, terminationTimeoutMs))) {
       // The process can exit while a descendant retains a redirected pipe.
       this.#process.stdout.destroy();
       this.#process.stderr.destroy();
-      throw new Error('Agent host process or its output did not close');
+      throw new Error('Agent host process or its output did not close', {
+        cause: terminationError,
+      });
     }
+    if (terminationError) throw terminationError;
   }
 
   #notify(listeners, chunk) {
@@ -98,6 +107,28 @@ export class AgentHost {
         // Subscriber failures do not interrupt other subscribers or the transport.
       }
     }
+  }
+}
+
+async function terminateProcessTree(child) {
+  const {pid} = child;
+  const exited = () => child.exitCode !== null || child.signalCode !== null;
+  if (!pid || exited()) return;
+
+  try {
+    if (process.platform === 'win32') {
+      const taskkill = join(process.env.SystemRoot ?? 'C:/Windows', 'System32', 'taskkill.exe');
+      await execute(taskkill, ['/PID', String(pid), '/T', '/F'], {
+        timeout: windowsTreeTimeoutMs,
+        windowsHide: true,
+      });
+    } else {
+      process.kill(-pid, 'SIGKILL');
+    }
+  } catch (error) {
+    if (exited()) return;
+    child.kill('SIGKILL');
+    return new Error('Agent host process tree did not terminate', {cause: error});
   }
 }
 

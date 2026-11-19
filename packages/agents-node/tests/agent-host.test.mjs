@@ -38,3 +38,31 @@ test('rejects when the executable fails to start', async () => {
     {code: 'ENOENT'},
   );
 });
+
+test('forced shutdown closes output inherited by a descendant', {timeout: 25000}, async (context) => {
+  context.mock.timers.enable({apis: ['setTimeout']});
+  const host = await AgentHost.start({executable: process.execPath});
+  const descendantStarted = new Promise((resolve) => {
+    let output = '';
+    host.subscribe((chunk) => {
+      output += chunk;
+      if (output.includes('descendant started')) resolve();
+    });
+  });
+
+  try {
+    await host.write(`
+      const {spawn} = require('node:child_process');
+      spawn(process.execPath, ['-e', 'setTimeout(() => {}, 40000)'], {stdio: 'inherit'});
+      process.stdout.write('descendant started');
+      setTimeout(() => {}, 40000);
+    `);
+    const disposed = host.dispose();
+    await descendantStarted;
+    context.mock.timers.tick(20000);
+    await disposed;
+    assert.notEqual(await host.completion, 0);
+  } finally {
+    await host.dispose();
+  }
+});
