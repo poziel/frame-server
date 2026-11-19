@@ -378,7 +378,7 @@ impl AgentConnector for CopilotConnector {
     }
     async fn send(&self, id: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
         let session = self.session(id).await?;
-        let (stop, mut stopped) = watch::channel(false);
+        let (stop, stopped) = watch::channel(false);
         {
             let mut hub = self.hub.lock().await;
             self.check()?;
@@ -397,24 +397,98 @@ impl AgentConnector for CopilotConnector {
             );
         }
         let mut subscription = session.subscribe();
-        let result = tokio::select! {
-            _=stopped.changed()=>{emit(&sink,id,&prompt.turn_id,EventKind::Completed{status:"cancelled".into(),error:None});Ok(())},
-            result=async {
-                while let Some(startup) = subscription.recv().now_or_never() { let event=startup.map_err(sdk_error)?; emit(&sink,id,&prompt.turn_id,EventKind::Metadata{name:"copilot.bootstrap".into(),data:serde_json::to_value(&event)?}); }
-                let mut message = sdk::MessageOptions::new(prompt.text.clone());
-                if !prompt.images.is_empty() {
-                    let attachments = prompt.parts(Provider::Copilot).into_iter().skip(1).map(serde_json::from_value).collect::<std::result::Result<Vec<sdk::Attachment>,_>>()?;
-                    message = message.with_attachments(attachments);
+        let result = async {
+            while let Some(startup) = subscription.recv().now_or_never() {
+                let event = startup.map_err(sdk_error)?;
+                emit(
+                    &sink,
+                    id,
+                    &prompt.turn_id,
+                    EventKind::Metadata {
+                        name: "copilot.bootstrap".into(),
+                        data: serde_json::to_value(&event)?,
+                    },
+                );
+            }
+            if *stopped.borrow() {
+                return Ok(());
+            }
+            let mut message = sdk::MessageOptions::new(prompt.text.clone())
+                .with_wait_timeout(std::time::Duration::from_secs(3600));
+            if !prompt.images.is_empty() {
+                let attachments = prompt
+                    .parts(Provider::Copilot)
+                    .into_iter()
+                    .skip(1)
+                    .map(serde_json::from_value)
+                    .collect::<std::result::Result<Vec<sdk::Attachment>, _>>()?;
+                message = message.with_attachments(attachments);
+            }
+            // A session-wide idle event can be left over from a cancelled request.
+            // Use the SDK's request-correlated terminal while still streaming events.
+            let completion = session.send_and_wait(message);
+            tokio::pin!(completion);
+            let mut mapping = Mapping::default();
+            let mut forward = |event: sdk::SessionEvent| -> Result<()> {
+                if *stopped.borrow() {
+                    return Ok(());
                 }
-                session.send(message).await.map_err(sdk_error)?;
-                let mut mapping=Mapping::default();
-                loop {let event=subscription.recv().await.map_err(sdk_error)?;let done=event.event_type=="session.idle" || event.event_type=="session.error";
-                    for mapped in mapping.event(&event.event_type,&event.data,&event.id){emit(&sink,id,&prompt.turn_id,mapped);}
-                    emit(&sink,id,&prompt.turn_id,EventKind::Metadata{name:"copilot.event".into(),data:serde_json::to_value(&event)?});
-                    if done{return Ok(());}
+                if !matches!(event.event_type.as_str(), "session.idle" | "session.error") {
+                    for mapped in mapping.event(&event.event_type, &event.data, &event.id) {
+                        emit(&sink, id, &prompt.turn_id, mapped);
+                    }
                 }
-            }=>result,
-        };
+                emit(
+                    &sink,
+                    id,
+                    &prompt.turn_id,
+                    EventKind::Metadata {
+                        name: "copilot.event".into(),
+                        data: serde_json::to_value(&event)?,
+                    },
+                );
+                Ok(())
+            };
+            let mut abort_reasserted = false;
+            let terminal = loop {
+                tokio::select! { biased;
+                    result = &mut completion => break result,
+                    event = subscription.recv() => {
+                        let event = event.map_err(sdk_error)?;
+                        // Stop can reach the SDK before it has enqueued this request.
+                        // Reassert it once the stopped request starts, before allowing reuse.
+                        if *stopped.borrow() && !abort_reasserted && event.event_type == "user.message" {
+                            abort_reasserted = true;
+                            // Keep waiting for correlated completion even if abort fails.
+                            let _ = session.abort().await;
+                        }
+                        forward(event)?;
+                    },
+                }
+            };
+            while let Some(event) = subscription.recv().now_or_never() {
+                forward(event.map_err(sdk_error)?)?;
+            }
+            if !*stopped.borrow() {
+                terminal.map_err(sdk_error)?;
+                for mapped in mapping.event("session.idle", &Value::Null, "") {
+                    emit(&sink, id, &prompt.turn_id, mapped);
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if *stopped.borrow() {
+            emit(
+                &sink,
+                id,
+                &prompt.turn_id,
+                EventKind::Completed {
+                    status: "cancelled".into(),
+                    error: None,
+                },
+            );
+        }
         self.settle(id, false).await;
         self.hub.lock().await.turns.remove(id);
         result
