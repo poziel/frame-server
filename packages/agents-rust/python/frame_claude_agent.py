@@ -164,7 +164,8 @@ class Bridge:
             kwargs["extra_args"] = {"strict-mcp-config": None}
         if options.get("mcpServers"):
             kwargs["mcp_servers"] = options["mcpServers"]
-        for source, target in (("model", "model"), ("systemPrompt", "system_prompt"), ("resumeId", "resume")):
+        for source, target in (("model", "model"), ("systemPrompt", "system_prompt"),
+                               ("resumeId", "resume"), ("effort", "effort")):
             if options.get(source) is not None:
                 kwargs[target] = options[source]
         if not options.get("resumeId"):

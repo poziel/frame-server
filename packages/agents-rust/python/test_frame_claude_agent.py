@@ -90,6 +90,10 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         content = [{"type":"text","text":"Reference"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"cG5n"}}]
         await self.bridge.dispatch("turn/send", {"sessionId":self.s.id,"turnId":"image-turn","text":"Reference","content":content})
         self.assertEqual(self.s.client.text[0]["message"]["content"], content)
+    async def test_session_effort_reaches_the_sdk_options(self):
+        info = await self.bridge.create({"cwd": ".", "model": "sonnet", "effort": "high"})
+        self.assertEqual(self.bridge.sessions[info["id"]].client.options.effort, "high")
+
     async def test_models_come_from_connected_sdk_initialization(self):
         result = await self.bridge.dispatch("models/list", {"sessionId": self.info["id"]})
         self.assertEqual(result, [{"value":"artist","displayName":"Artist"}])

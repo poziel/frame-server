@@ -358,10 +358,21 @@ impl AgentConnector for CodexConnector {
         })
     }
     async fn list_models(&self, _session: &str) -> Result<Vec<AgentModel>> {
-        let rpc = self
-            .rpc
-            .get()
-            .ok_or_else(|| AgentError::msg("Codex is not connected"))?;
+        Ok(self
+            .configuration_models()
+            .await?
+            .into_iter()
+            .map(|model| AgentModel {
+                id: model.id,
+                label: model.label,
+            })
+            .collect())
+    }
+    fn can_configure_turn(&self) -> bool {
+        true
+    }
+    async fn configuration_models(&self) -> Result<Vec<ConfigurationModel>> {
+        let rpc = self.connection().await?;
         let mut models = Vec::new();
         let mut cursor = Value::Null;
         loop {
@@ -371,11 +382,42 @@ impl AgentConnector for CodexConnector {
                     json!({"limit":100,"cursor":cursor,"includeHidden":false}),
                 )
                 .await?;
-            models.extend(model_catalog(&result["data"], "model", "displayName"));
-            cursor = result["nextCursor"].clone();
-            if cursor.is_null() {
+            models.extend(
+                result["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|model| {
+                        if model["hidden"] == true {
+                            return None;
+                        }
+                        let id = model["model"].as_str()?;
+                        Some(ConfigurationModel {
+                            id: id.into(),
+                            label: model["displayName"].as_str().unwrap_or(id).into(),
+                            efforts: model["supportedReasoningEfforts"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|choice| {
+                                    choice["reasoningEffort"].as_str().map(str::to_owned)
+                                })
+                                .collect(),
+                            effort_required: false,
+                            default_effort: model["defaultReasoningEffort"]
+                                .as_str()
+                                .map(str::to_owned),
+                        })
+                    }),
+            );
+            let next = result["nextCursor"].clone();
+            if next.is_null() {
                 break;
             }
+            if next == cursor {
+                return Err(AgentError::msg("Codex repeated a model catalog cursor"));
+            }
+            cursor = next;
         }
         Ok(models)
     }
@@ -411,6 +453,16 @@ impl AgentConnector for CodexConnector {
         Ok(sessions)
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
+        self.send_configured(session, prompt, sink, TurnConfiguration::default())
+            .await
+    }
+    async fn send_configured(
+        &self,
+        session: &str,
+        prompt: Prompt,
+        sink: EventSink,
+        configuration: TurnConfiguration,
+    ) -> Result<()> {
         {
             let mut turns = self.turns.lock().await;
             if turns.contains_key(session) {
@@ -422,18 +474,20 @@ impl AgentConnector for CodexConnector {
         let outcome = async {
             let rpc = self.connection().await?;
             let mut events = rpc.subscribe();
-            let result = rpc
-                .request(
-                    "turn/start",
-                    json!({
-    "threadId": session,
-    "input": prompt.parts(Provider::Codex),
-    "approvalPolicy": if self.config.app_tools_only { "never" } else { "on-request" },
-    "approvalsReviewer": "user",
-    "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
-}),
-                )
-                .await?;
+            let mut params = json!({
+                "threadId": session,
+                "input": prompt.parts(Provider::Codex),
+                "approvalPolicy": if self.config.app_tools_only { "never" } else { "on-request" },
+                "approvalsReviewer": "user",
+                "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
+            });
+            if let Some(model) = configuration.model {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = configuration.effort {
+                params["effort"] = json!(effort);
+            }
+            let result = rpc.request("turn/start", params).await?;
             let turn = result["turn"]["id"]
                 .as_str()
                 .ok_or_else(|| AgentError::msg("Codex omitted turn ID"))?

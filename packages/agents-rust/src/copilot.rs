@@ -352,14 +352,54 @@ impl AgentConnector for CopilotConnector {
         Ok(info)
     }
     async fn list_models(&self, _session: &str) -> Result<Vec<AgentModel>> {
-        // Runtime calls this only after creating a live session.
+        Ok(self
+            .configuration_models()
+            .await?
+            .into_iter()
+            .map(|model| AgentModel {
+                id: model.id,
+                label: model.label,
+            })
+            .collect())
+    }
+    fn can_configure_turn(&self) -> bool {
+        true
+    }
+    async fn configuration_models(&self) -> Result<Vec<ConfigurationModel>> {
         let models = self
             .client()
             .await?
             .list_models()
             .await
             .map_err(sdk_error)?;
-        Ok(model_catalog(&serde_json::to_value(models)?, "id", "name"))
+        let value = serde_json::to_value(models)?;
+        let available = model_catalog(&value, "id", "name");
+        Ok(available
+            .into_iter()
+            .map(|model| {
+                let native = value
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|entry| entry["id"] == model.id);
+                let efforts = native
+                    .and_then(|entry| entry["supportedReasoningEfforts"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|effort| effort.as_str().map(str::to_owned))
+                    .collect();
+                let default_effort = native
+                    .and_then(|entry| entry["defaultReasoningEffort"].as_str())
+                    .map(str::to_owned);
+                ConfigurationModel {
+                    id: model.id,
+                    label: model.label,
+                    efforts,
+                    effort_required: false,
+                    default_effort,
+                }
+            })
+            .collect())
     }
     async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
         Ok(self
@@ -377,6 +417,16 @@ impl AgentConnector for CopilotConnector {
             .collect())
     }
     async fn send(&self, id: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
+        self.send_configured(id, prompt, sink, TurnConfiguration::default())
+            .await
+    }
+    async fn send_configured(
+        &self,
+        id: &str,
+        prompt: Prompt,
+        sink: EventSink,
+        configuration: TurnConfiguration,
+    ) -> Result<()> {
         let session = self.session(id).await?;
         let (stop, stopped) = watch::channel(false);
         {
@@ -409,6 +459,15 @@ impl AgentConnector for CopilotConnector {
                         data: serde_json::to_value(&event)?,
                     },
                 );
+            }
+            if *stopped.borrow() {
+                return Ok(());
+            }
+            if let Some(model) = configuration.model {
+                session.set_model(&model, Some(sdk::SetModelOptions {
+                    reasoning_effort: configuration.effort,
+                    ..Default::default()
+                })).await.map_err(sdk_error)?;
             }
             if *stopped.borrow() {
                 return Ok(());

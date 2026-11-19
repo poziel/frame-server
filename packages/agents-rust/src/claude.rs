@@ -75,7 +75,20 @@ impl AgentConnector for ClaudeConnector {
         }
     }
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
+        self.create_configured_session(options, None).await
+    }
+    fn can_configure_session_effort(&self) -> bool {
+        true
+    }
+    async fn create_configured_session(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+    ) -> Result<SessionInfo> {
         let mut params = serde_json::to_value(options)?;
+        if let Some(effort) = effort {
+            params["effort"] = json!(effort);
+        }
         params["appToolsOnly"] = json!(self.config.app_tools_only);
         if self.config.enable_session_permission_modes && !self.config.app_tools_only {
             params["enablePermissionModes"] = json!(true);
@@ -103,6 +116,19 @@ impl AgentConnector for ClaudeConnector {
             );
         }
         Ok(info)
+    }
+    fn initial_permission_modes(&self) -> Vec<PermissionMode> {
+        if !self.config.enable_session_permission_modes || self.config.app_tools_only {
+            return Vec::new();
+        }
+        [("default", "Default"), ("acceptEdits", "Accept edits")]
+            .into_iter()
+            .map(|(id, label)| PermissionMode {
+                id: id.into(),
+                label: label.into(),
+                description: None,
+            })
+            .collect()
     }
     async fn permission_modes(&self, session: &str) -> Option<SessionPermissions> {
         let permissions = self.permissions.lock().await.get(session).cloned()?;

@@ -197,6 +197,44 @@ An enabled `session/create` response includes `permissions` with `activeMode` an
 `mode` while the session is idle. The response reports `activeMode` after the
 provider accepts the change. Tool approvals still belong to individual turns.
 
+### AI configuration catalog
+
+Set the optional host-owned `agentConfiguration` map to enable
+`configuration/list` and restrict the runtime to the listed providers.
+The request takes the same trusted `applicationId` as `session/create`.
+An entry can supply a model allowlist with native effort IDs and a permission
+mode allowlist. An explicit model list requires an approved model at session
+creation. Effort choices on an allowlisted model require an explicit effort
+where the adapter applies it. Leaving a model list out enables discovery
+where supported. Hosts can supply choices for connectors whose model catalogs
+are available only after session creation.
+
+```json
+{
+  "connectors": {"claude": {"enableSessionPermissionModes": true}},
+  "agentConfiguration": {
+    "codex": {},
+    "claude": {
+      "models": [{"id": "your-model-id", "label": "Your model", "efforts": ["low", "high"]}],
+      "permissionModes": ["default", "acceptEdits"]
+    },
+    "gemini": {},
+    "copilot": {},
+    "opencode": {}
+  }
+}
+```
+
+The response includes provider IDs, models and their efforts, permission
+choices, and the supported timing of model and effort changes. The same
+policy governs session creation, live permission changes, and turn overrides.
+Use optional `permissionMode` on `session/create` for the requested initial
+mode. Permission modes still require the applicable connector opt-in and are
+confirmed by the provider. The app can use `model` and `effort` on
+`turn/send` when the connector advertises next-turn changes. Session-scoped
+effort goes on `session/create` with an explicit model. The npm and NuGet
+hosts forward these fields through the same JSONL transport.
+
 ## Frame integration and boundaries
 
 Use `createJsonLineAgentConnection` with a host-provided `AgentLineTransport`, then `createAgentChatSession` with that connection and session options. These helpers do not spawn native processes or register shell views. The resulting chat can be embedded or registered explicitly using the existing chat view API.

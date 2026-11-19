@@ -124,6 +124,46 @@ impl OpenCodeConnector {
         }
         Ok(req)
     }
+    async fn discover_models(&self, cwd: Option<&str>) -> Result<Vec<ConfigurationModel>> {
+        let value: Value = self
+            .request(Method::GET, "provider", cwd)?
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let connected = value["connected"].as_array().cloned().unwrap_or_default();
+        let mut models = Vec::new();
+        for provider in value["all"].as_array().into_iter().flatten() {
+            if !connected.contains(&provider["id"]) {
+                continue;
+            }
+            if let Some(entries) = provider["models"].as_object() {
+                for (id, model) in entries {
+                    if model["status"] == "deprecated" {
+                        continue;
+                    }
+                    let supplier = provider["id"].as_str().unwrap_or_default();
+                    models.push(ConfigurationModel {
+                        id: format!("{supplier}/{id}"),
+                        efforts: model["variants"]
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|variants| variants.keys().cloned())
+                            .collect(),
+                        effort_required: false,
+                        default_effort: None,
+                        label: format!(
+                            "{} · {}",
+                            provider["name"].as_str().unwrap_or(supplier),
+                            model["name"].as_str().unwrap_or(id)
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(models)
+    }
     async fn options(&self, session: &str) -> Result<SessionOptions> {
         validate_id(session)?;
         self.state
@@ -466,39 +506,33 @@ impl AgentConnector for OpenCodeConnector {
     }
     async fn list_models(&self, session: &str) -> Result<Vec<AgentModel>> {
         let options = self.options(session).await?;
-        let value: Value = self
-            .request(Method::GET, "provider", Some(&options.cwd))?
-            .send()
+        Ok(self
+            .discover_models(Some(&options.cwd))
             .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let connected = value["connected"].as_array().cloned().unwrap_or_default();
-        let mut models = Vec::new();
-        for provider in value["all"].as_array().into_iter().flatten() {
-            if !connected.contains(&provider["id"]) {
-                continue;
-            }
-            if let Some(entries) = provider["models"].as_object() {
-                for (id, model) in entries {
-                    if model["status"] == "deprecated" {
-                        continue;
-                    }
-                    let supplier = provider["id"].as_str().unwrap_or_default();
-                    models.push(AgentModel {
-                        id: format!("{supplier}/{id}"),
-                        label: format!(
-                            "{} · {}",
-                            provider["name"].as_str().unwrap_or(supplier),
-                            model["name"].as_str().unwrap_or(id)
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(models)
+            .into_iter()
+            .map(|model| AgentModel {
+                id: model.id,
+                label: model.label,
+            })
+            .collect())
+    }
+    async fn configuration_models(&self) -> Result<Vec<ConfigurationModel>> {
+        self.discover_models(None).await
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
+        self.send_configured(session, prompt, sink, TurnConfiguration::default())
+            .await
+    }
+    fn can_configure_turn(&self) -> bool {
+        true
+    }
+    async fn send_configured(
+        &self,
+        session: &str,
+        prompt: Prompt,
+        sink: EventSink,
+        configuration: TurnConfiguration,
+    ) -> Result<()> {
         validate_id(session)?;
         let (stop, mut stopped) = watch::channel(false);
         let (mark_started, started) = watch::channel(false);
@@ -534,7 +568,8 @@ impl AgentConnector for OpenCodeConnector {
             // OpenCode uses its ascending IDs to order session messages.
             let mut body=json!({"parts":prompt.parts(Provider::Opencode)});
             if let Some(system)=&options.system_prompt {body["system"]=json!(system);}
-            if let Some(model)=&options.model { let (provider,model)=model.split_once('/').ok_or_else(||AgentError::msg("OpenCode model must be providerID/modelID"))?; body["model"]=json!({"providerID":provider,"modelID":model}); }
+            if let Some(variant) = configuration.effort { body["variant"] = json!(variant); }
+            if let Some(model) = configuration.model.as_ref().or(options.model.as_ref()) { let (provider,model)=model.split_once('/').ok_or_else(||AgentError::msg("OpenCode model must be providerID/modelID"))?; body["model"]=json!({"providerID":provider,"modelID":model}); }
             self.request(Method::POST,&format!("session/{session}/prompt_async"),Some(&options.cwd))?.json(&body).send().await?.error_for_status()?;
             loop { tokio::select! {
                 _=stopped.changed()=> { emit(&sink,session,&prompt.turn_id,EventKind::Completed{status:"cancelled".into(),error:None}); return Ok(()); }
@@ -936,6 +971,12 @@ mod http_tests {
             assert!(req.contains("hello"));
             assert!(!req.contains("\"messageID\""));
             assert!(req.contains("data:image/png;base64,cG5n"));
+            let body: Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(
+                body["model"],
+                json!({"providerID":"example","modelID":"model"})
+            );
+            assert_eq!(body["variant"], "high");
             prompt
                 .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 .await
@@ -958,7 +999,7 @@ mod http_tests {
         let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            connector.send(
+            connector.send_configured(
                 &session.id,
                 Prompt {
                     images: vec![PromptImage {
@@ -970,6 +1011,10 @@ mod http_tests {
                     turn_id: "turn".into(),
                 },
                 sink,
+                TurnConfiguration {
+                    model: Some("example/model".into()),
+                    effort: Some("high".into()),
+                },
             ),
         )
         .await

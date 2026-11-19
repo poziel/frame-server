@@ -26,6 +26,8 @@ pub struct RuntimeConfig {
     pub allow_all_history: bool,
     #[serde(default)]
     pub allowed_roots: Vec<PathBuf>,
+    /// When configured, only listed providers are enabled for this host.
+    pub agent_configuration: Option<HashMap<Provider, ProviderConfiguration>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +53,7 @@ struct Active {
 struct Live {
     handle: SessionHandle,
     active: Mutex<Option<Active>>,
+    model: Option<String>,
 }
 
 pub struct AgentRuntime {
@@ -124,6 +127,7 @@ impl AgentRuntime {
         }
     }
     fn connector(&self, provider: Provider) -> Result<&Arc<dyn AgentConnector>> {
+        self.provider_policy(provider)?;
         self.check()?;
         self.connectors
             .get(&provider)
@@ -145,8 +149,106 @@ impl AgentRuntime {
         }
         Ok(id.into())
     }
+    fn provider_policy(&self, provider: Provider) -> Result<Option<&ProviderConfiguration>> {
+        self.config
+            .agent_configuration
+            .as_ref()
+            .map(|policies| {
+                policies
+                    .get(&provider)
+                    .ok_or_else(|| AgentError::msg("Provider is disabled by the host"))
+            })
+            .transpose()
+    }
+    fn validate_model(&self, provider: Provider, model: Option<&str>) -> Result<()> {
+        if let Some(models) = self
+            .provider_policy(provider)?
+            .and_then(|policy| policy.models.as_ref())
+        {
+            if !models.iter().any(|entry| Some(entry.id.as_str()) == model) {
+                return Err(AgentError::msg("Choose a model approved by the host"));
+            }
+        }
+        Ok(())
+    }
+    fn validate_effort(
+        &self,
+        provider: Provider,
+        model: Option<&str>,
+        effort: Option<&str>,
+        supported: bool,
+    ) -> Result<()> {
+        if effort.is_some() && (!supported || model.is_none()) {
+            return Err(AgentError::Unsupported(
+                "effort for the selected model and operation".into(),
+            ));
+        }
+        let configured = self
+            .provider_policy(provider)?
+            .and_then(|policy| policy.models.as_ref());
+        if let Some(entry) = configured
+            .and_then(|models| models.iter().find(|entry| Some(entry.id.as_str()) == model))
+        {
+            if effort.is_some_and(|choice| !entry.efforts.iter().any(|value| value == choice))
+                || (supported
+                    && (entry.effort_required || !entry.efforts.is_empty())
+                    && effort.is_none())
+            {
+                return Err(AgentError::msg(
+                    "Choose an effort level approved for this model",
+                ));
+            }
+        }
+        Ok(())
+    }
+    fn validate_permission(&self, provider: Provider, mode: &str) -> Result<()> {
+        if self
+            .provider_policy(provider)?
+            .and_then(|policy| policy.permission_modes.as_ref())
+            .is_some_and(|modes| !modes.iter().any(|value| value == mode))
+        {
+            return Err(AgentError::msg("Permission mode is disabled by the host"));
+        }
+        Ok(())
+    }
+    async fn configuration(&self, application_id: &str) -> Result<Value> {
+        self.check()?;
+        self.application(application_id)?;
+        let Some(configured) = &self.config.agent_configuration else {
+            return Err(AgentError::Unsupported(
+                "agent configuration catalog".into(),
+            ));
+        };
+        let mut providers = Vec::new();
+        for (provider, policy) in configured {
+            let connector = self.connector(*provider)?;
+            let mut models = match &policy.models {
+                Some(models) => models.clone(),
+                None => connector.configuration_models().await.unwrap_or_default(),
+            };
+            let next_turn = connector.can_configure_turn();
+            let session_effort = connector.can_configure_session_effort();
+            for model in &mut models {
+                if next_turn || session_effort {
+                    model.effort_required |= policy.models.is_some() && !model.efforts.is_empty();
+                } else {
+                    model.efforts.clear();
+                    model.effort_required = false;
+                    model.default_effort = None;
+                }
+            }
+            let mut permissions = connector.initial_permission_modes();
+            permissions.retain(|mode| self.validate_permission(*provider, &mode.id).is_ok());
+            providers.push(json!({"id":provider,"models":models,"modelRequired":policy.models.is_some(),
+                "modelChange":if next_turn {"nextTurn"} else {"newSession"},
+                "effortChange":if next_turn {"nextTurn"} else if session_effort {"newSession"} else {"none"},
+                "permissions":permissions}));
+        }
+        providers.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+        Ok(json!(providers))
+    }
     pub fn capabilities(&self) -> Value {
-        json!(self.connectors.iter().map(|(provider,connector)|json!({"provider":provider,"capabilities":connector.capabilities()})).collect::<Vec<_>>())
+        json!(self.connectors.iter().filter(|(provider,_)|self.provider_policy(**provider).is_ok()).map(|(provider,connector)|json!({"provider":provider,"capabilities":connector.capabilities()})).collect::<Vec<_>>())
     }
     pub async fn create_session(
         &self,
@@ -154,8 +256,29 @@ impl AgentRuntime {
         application_id: &str,
         options: SessionOptions,
     ) -> Result<SessionHandle> {
+        self.create_session_with_configuration(provider, application_id, options, None, None)
+            .await
+    }
+    async fn create_session_with_configuration(
+        &self,
+        provider: Provider,
+        application_id: &str,
+        options: SessionOptions,
+        permission: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<SessionHandle> {
         let app = self.application(application_id)?;
         let connector = self.connector(provider)?;
+        self.validate_model(provider, options.model.as_deref())?;
+        self.validate_effort(
+            provider,
+            options.model.as_deref(),
+            effort,
+            connector.can_configure_session_effort(),
+        )?;
+        if let Some(mode) = permission {
+            self.validate_permission(provider, mode)?;
+        }
         let cwd = tokio::fs::canonicalize(&options.cwd).await?;
         if !cwd.is_dir() {
             return Err(AgentError::msg(
@@ -190,10 +313,42 @@ impl AgentRuntime {
                 .values()
                 .find(|s| s.handle.provider == provider && s.handle.provider_session_id == *id)
             {
+                if self.config.agent_configuration.is_some()
+                    || permission.is_some()
+                    || effort.is_some()
+                {
+                    return Err(AgentError::msg(
+                        "Close the active session before resuming with configuration",
+                    ));
+                }
                 return Ok(live.handle.clone());
             }
         }
-        let info = connector.create_session(options).await?;
+        let model = options.model.clone();
+        let info = connector.create_configured_session(options, effort).await?;
+        if let Some(mode) = permission {
+            let negotiated = connector
+                .permission_modes(&info.id)
+                .await
+                .ok_or_else(|| AgentError::Unsupported("initial permission mode".into()))?;
+            if negotiated.active_mode != mode
+                && connector.set_permission_mode(&info.id, mode).await? != mode
+            {
+                return Err(AgentError::msg(
+                    "Provider did not confirm requested permission mode",
+                ));
+            }
+        }
+        if self
+            .provider_policy(provider)?
+            .and_then(|policy| policy.permission_modes.as_ref())
+            .is_some()
+        {
+            let confirmed = connector.permission_modes(&info.id).await.ok_or_else(|| {
+                AgentError::msg("Provider did not confirm an allowed permission mode")
+            })?;
+            self.validate_permission(provider, &confirmed.active_mode)?;
+        }
         self.check()?;
         let handle = SessionHandle {
             session_id: uuid::Uuid::new_v4().to_string(),
@@ -223,6 +378,7 @@ impl AgentRuntime {
             Arc::new(Live {
                 handle: handle.clone(),
                 active: Mutex::new(None),
+                model,
             }),
         );
         Ok(handle)
@@ -249,6 +405,7 @@ impl AgentRuntime {
     ) -> Result<Vec<OwnedSession>> {
         self.check()?;
         let app = self.application(application_id)?;
+        self.provider_policy(provider)?;
         if !all {
             return Ok(self
                 .history
@@ -293,7 +450,14 @@ impl AgentRuntime {
         Ok(self
             .connector(live.handle.provider)?
             .permission_modes(&live.handle.provider_session_id)
-            .await)
+            .await
+            .map(|mut permissions| {
+                permissions.modes.retain(|mode| {
+                    self.validate_permission(live.handle.provider, &mode.id)
+                        .is_ok()
+                });
+                permissions
+            }))
     }
 
     /// Changes policy between turns and verifies the provider's acknowledgement.
@@ -307,6 +471,7 @@ impl AgentRuntime {
             ));
         }
         let connector = self.connector(live.handle.provider)?;
+        self.validate_permission(live.handle.provider, mode)?;
         let session = &live.handle.provider_session_id;
         let permissions = connector
             .permission_modes(session)
@@ -342,8 +507,43 @@ impl AgentRuntime {
         F: FnOnce(Prompt) -> Fut,
         Fut: std::future::Future<Output = Result<Prompt>>,
     {
+        self.send_configured(id, prompt, sink, TurnConfiguration::default(), prepare)
+            .await
+    }
+    async fn send_configured<F, Fut>(
+        &self,
+        id: &str,
+        prompt: Prompt,
+        sink: EventSink,
+        mut configuration: TurnConfiguration,
+        prepare: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(Prompt) -> Fut,
+        Fut: std::future::Future<Output = Result<Prompt>>,
+    {
         let live = self.session(id).await?;
-        let connector = self.connector(live.handle.provider)?.clone();
+        let provider = live.handle.provider;
+        let connector = self.connector(provider)?.clone();
+        if connector.can_configure_turn()
+            && configuration.model.is_none()
+            && self
+                .provider_policy(provider)?
+                .is_some_and(|policy| policy.models.is_some())
+        {
+            configuration.model.clone_from(&live.model);
+        }
+        let model = configuration.model.as_deref().or(live.model.as_deref());
+        self.validate_model(provider, model)?;
+        self.validate_effort(
+            provider,
+            model,
+            configuration.effort.as_deref(),
+            connector.can_configure_turn(),
+        )?;
+        if configuration.effort.is_some() && configuration.model.is_none() {
+            return Err(AgentError::msg("An explicit model is required with effort"));
+        }
         if prompt.turn_id.trim().is_empty() || prompt.text.trim().is_empty() {
             return Err(AgentError::msg("Prompt and turn ID cannot be empty"));
         }
@@ -367,7 +567,9 @@ impl AgentRuntime {
         let work = async {
             let prepared = prepare(prompt.clone()).await?;
             work_started.store(true, Ordering::Release);
-            connector.send(provider_id, prepared, events).await
+            connector
+                .send_configured(provider_id, prepared, events, configuration)
+                .await
         };
         tokio::pin!(work);
         let mut terminal = None;
@@ -486,18 +688,21 @@ impl AgentRuntime {
         }
         match method {
             "initialize" | "connector/capabilities" => Ok(self.capabilities()),
+            "configuration/list" => self.configuration(field(&params, "applicationId")?).await,
             "session/create" => {
                 let provider: Provider = serde_json::from_value(params["provider"].clone())?;
                 let options: SessionOptions = serde_json::from_value(params.clone())?;
                 let handle = self
-                    .create_session(provider, field(&params, "applicationId")?, options)
+                    .create_session_with_configuration(
+                        provider,
+                        field(&params, "applicationId")?,
+                        options,
+                        params["permissionMode"].as_str(),
+                        params["effort"].as_str(),
+                    )
                     .await?;
                 let mut result = serde_json::to_value(&handle)?;
-                if let Some(permissions) = self
-                    .connector(provider)?
-                    .permission_modes(&handle.provider_session_id)
-                    .await
-                {
+                if let Some(permissions) = self.permission_modes(&handle.session_id).await? {
                     result["permissions"] = serde_json::to_value(permissions)?;
                 }
                 Ok(result)
@@ -521,6 +726,19 @@ impl AgentRuntime {
             }
             "models/list" => {
                 let live = self.session(field(&params, "sessionId")?).await?;
+                if let Some(models) = self
+                    .provider_policy(live.handle.provider)?
+                    .and_then(|policy| policy.models.as_ref())
+                {
+                    let choices: Vec<_> = models
+                        .iter()
+                        .map(|model| AgentModel {
+                            id: model.id.clone(),
+                            label: model.label.clone(),
+                        })
+                        .collect();
+                    return Ok(serde_json::to_value(choices)?);
+                }
                 Ok(serde_json::to_value(
                     self.connector(live.handle.provider)?
                         .list_models(&live.handle.provider_session_id)
@@ -529,8 +747,15 @@ impl AgentRuntime {
             }
             "turn/send" => {
                 let prompt: Prompt = serde_json::from_value(params.clone())?;
-                self.send(field(&params, "sessionId")?, prompt, sink)
-                    .await?;
+                let configuration = serde_json::from_value(params.clone())?;
+                self.send_configured(
+                    field(&params, "sessionId")?,
+                    prompt,
+                    sink,
+                    configuration,
+                    |prompt| std::future::ready(Ok(prompt)),
+                )
+                .await?;
                 Ok(Value::Null)
             }
             "turn/cancel" => {

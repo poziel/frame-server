@@ -305,9 +305,28 @@ pub trait AgentConnector: Send + Sync {
     fn provider(&self) -> Provider;
     fn capabilities(&self) -> Capabilities;
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo>;
+    /// Whether this adapter can set effort when creating a native session.
+    fn can_configure_session_effort(&self) -> bool {
+        false
+    }
+    /// Applies a session-scoped effort when the adapter supports it.
+    async fn create_configured_session(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+    ) -> Result<SessionInfo> {
+        if effort.is_some() {
+            return Err(AgentError::Unsupported("session effort".into()));
+        }
+        self.create_session(options).await
+    }
     /// Catalog from an already connected session. Hosts must not call this to boot providers.
     async fn list_models(&self, _session: &str) -> Result<Vec<AgentModel>> {
         Err(AgentError::Unsupported("model catalog".into()))
+    }
+    /// Potential permission modes, subject to session negotiation.
+    fn initial_permission_modes(&self) -> Vec<PermissionMode> {
+        Vec::new()
     }
     /// Report modes the session currently supports and is authorized to select.
     async fn permission_modes(&self, _session: &str) -> Option<SessionPermissions> {
@@ -321,6 +340,27 @@ pub trait AgentConnector: Send + Sync {
         Err(AgentError::Unsupported("provider-wide history".into()))
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()>;
+    /// Whether model and effort overrides can be applied to an existing session.
+    fn can_configure_turn(&self) -> bool {
+        false
+    }
+    /// Applies explicit per-turn configuration through the native provider.
+    async fn send_configured(
+        &self,
+        session: &str,
+        prompt: Prompt,
+        sink: EventSink,
+        configuration: TurnConfiguration,
+    ) -> Result<()> {
+        if configuration.model.is_some() || configuration.effort.is_some() {
+            return Err(AgentError::Unsupported("per-turn model or effort".into()));
+        }
+        self.send(session, prompt, sink).await
+    }
+    /// Catalog that can be obtained without creating a provider session.
+    async fn configuration_models(&self) -> Result<Vec<ConfigurationModel>> {
+        Ok(Vec::new())
+    }
     async fn respond(
         &self,
         session: &str,
@@ -346,6 +386,37 @@ pub struct PermissionMode {
 pub struct SessionPermissions {
     pub active_mode: String,
     pub modes: Vec<PermissionMode>,
+}
+
+/// Model and provider-native effort choices exposed to a host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigurationModel {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub effort_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+}
+
+/// A trusted catalog and optional allowlists for a provider.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfiguration {
+    /// Omit to let the connector discover a catalog where supported.
+    pub models: Option<Vec<ConfigurationModel>>,
+    /// Omit to inherit supported native permissions.
+    pub permission_modes: Option<Vec<String>>,
+}
+
+/// Explicit overrides applied to a single turn.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TurnConfiguration {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

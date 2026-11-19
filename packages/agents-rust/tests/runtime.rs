@@ -20,6 +20,7 @@ struct Fake {
     cleaned: AtomicUsize,
     disposed: AtomicUsize,
     permission_updates: std::sync::Mutex<HashMap<String, String>>,
+    configured_turn: std::sync::Mutex<Option<TurnConfiguration>>,
 }
 #[async_trait]
 impl AgentConnector for Fake {
@@ -66,6 +67,19 @@ impl AgentConnector for Fake {
             .unwrap()
             .insert(session.into(), mode.into());
         Ok(mode.into())
+    }
+    fn can_configure_turn(&self) -> bool {
+        true
+    }
+    async fn send_configured(
+        &self,
+        session: &str,
+        prompt: Prompt,
+        sink: EventSink,
+        configuration: TurnConfiguration,
+    ) -> Result<()> {
+        *self.configured_turn.lock().unwrap() = Some(configuration);
+        self.send(session, prompt, sink).await
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
         emit(
@@ -528,4 +542,76 @@ async fn stalled_cancellation_disposes_provider_before_releasing_turn() {
         matches!(rx.recv().await.unwrap().event,EventKind::Completed{status,..} if status=="error")
     );
     assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn configuration_allowlists_apply_to_catalog_sessions_and_turns() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({
+        "applicationId":"test",
+        "agentConfiguration":{
+            "codex":{"models":[{"id":"approved","label":"Approved","efforts":["medium"]}],
+                "permissionModes":["ask"]}
+        }
+    }))
+    .unwrap();
+    let fake = Arc::new(Fake::default());
+    let runtime = AgentRuntime::with_connectors(config, connectors(fake.clone()))
+        .await
+        .unwrap();
+    let (sink, _events) = mpsc::unbounded_channel();
+    let catalog = runtime
+        .handle(
+            "configuration/list",
+            json!({"applicationId":"test"}),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(catalog[0]["id"], "codex");
+    assert_eq!(catalog[0]["modelChange"], "nextTurn");
+    assert_eq!(catalog[0]["effortChange"], "nextTurn");
+    assert_eq!(catalog[0]["models"][0]["effortRequired"], true);
+    let mut request =
+        json!({"provider":"claude","applicationId":"test","cwd":dir.path(),"model":"approved"});
+    for (field, value) in [
+        ("provider", "claude"),
+        ("model", "unapproved"),
+        ("permissionMode", "edit"),
+    ] {
+        let mut rejected =
+            json!({"provider":"codex","applicationId":"test","cwd":dir.path(),"model":"approved"});
+        rejected[field] = json!(value);
+        assert!(runtime
+            .handle("session/create", rejected, sink.clone())
+            .await
+            .is_err());
+    }
+    assert_eq!(fake.created.load(Ordering::SeqCst), 0);
+    request["provider"] = json!("codex");
+    request["permissionMode"] = json!("ask");
+    let session = runtime
+        .handle("session/create", request, sink.clone())
+        .await
+        .unwrap();
+    assert_eq!(session["permissions"]["activeMode"], "ask");
+    assert_eq!(session["permissions"]["modes"].as_array().unwrap().len(), 1);
+    let id = session["sessionId"].as_str().unwrap();
+    assert!(runtime.set_permission_mode(id, "edit").await.is_err());
+    let mut turn =
+        json!({"sessionId":id,"turnId":"turn","text":"hi","model":"approved","effort":"high"});
+    assert!(runtime
+        .handle("turn/send", turn.clone(), sink.clone())
+        .await
+        .is_err());
+    turn["effort"] = json!("medium");
+    runtime.handle("turn/send", turn, sink).await.unwrap();
+    let recorded = fake.configured_turn.lock().unwrap();
+    assert_eq!(
+        recorded.as_ref().unwrap().model.as_deref(),
+        Some("approved")
+    );
+    assert_eq!(recorded.as_ref().unwrap().effort.as_deref(), Some("medium"));
 }
