@@ -372,6 +372,10 @@ impl AgentConnector for GeminiConnector {
         self.clear_permissions(rpc, session).await;
         Ok(())
     }
+    async fn close_session(&self, session: &str) -> Result<()> {
+        self.models.lock().await.remove(session);
+        Ok(())
+    }
     async fn dispose(&self) -> Result<()> {
         self.closed.store(true, Ordering::SeqCst);
         if let Some(rpc) = self.rpc.get() {

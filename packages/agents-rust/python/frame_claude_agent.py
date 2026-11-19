@@ -177,7 +177,15 @@ class Bridge:
         s.queue = asyncio.Queue()
         ready = asyncio.get_running_loop().create_future()
         s.worker = asyncio.create_task(self.run_session(s, ready))
-        await ready
+        try:
+            await ready
+        except BaseException:
+            s.worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await s.worker
+            if self.sessions.get(sid) is s:
+                del self.sessions[sid]
+            raise
         result = {"id": sid, "cwd": s.cwd, "title": None}
         if s.switch_modes:
             result["permissions"] = self.permission_modes(s)
@@ -356,14 +364,19 @@ class Bridge:
                 s.worker.cancel()
                 await s.worker
 
+    async def close_session(self, s):
+        if s.task:
+            await self.cancel(s)
+        if not s.closed:
+            await s.queue.put(None)
+            await s.worker
+        if self.sessions.get(s.id) is s:
+            del self.sessions[s.id]
+
     async def shutdown(self):
         self.stopping = True
-        for s in self.sessions.values():
-            if s.task:
-                await self.cancel(s)
-            if not s.closed:
-                await s.queue.put(None)
-                await s.worker
+        for s in list(self.sessions.values()):
+            await self.close_session(s)
 
     async def dispatch(self, method, p):
         if method == "initialize":
@@ -382,6 +395,11 @@ class Bridge:
                      "cwd": getattr(e, "cwd", None)} for e in entries]
         if method == "shutdown":
             await self.shutdown()
+            return None
+        if method == "session/close":
+            s = self.sessions.get(p["sessionId"])
+            if s is not None:
+                await self.close_session(s)
             return None
         s = self.sessions[p["sessionId"]]
         if s.closed:

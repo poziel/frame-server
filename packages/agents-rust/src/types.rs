@@ -368,6 +368,10 @@ pub trait AgentConnector: Send + Sync {
         response: InteractionResponse,
     ) -> Result<()>;
     async fn cancel(&self, session: &str) -> Result<()>;
+    /// Releases an idle native connection while retaining provider history.
+    async fn close_session(&self, _session: &str) -> Result<()> {
+        Ok(())
+    }
     async fn dispose(&self) -> Result<()>;
 }
 

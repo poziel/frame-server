@@ -6,7 +6,7 @@ use frame_agent_connectors::{
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -21,6 +21,8 @@ struct Fake {
     disposed: AtomicUsize,
     permission_updates: std::sync::Mutex<HashMap<String, String>>,
     configured_turn: std::sync::Mutex<Option<TurnConfiguration>>,
+    reject_mode: AtomicBool,
+    closed: AtomicUsize,
 }
 #[async_trait]
 impl AgentConnector for Fake {
@@ -42,6 +44,16 @@ impl AgentConnector for Fake {
             cwd: Some(options.cwd),
         })
     }
+    fn initial_permission_modes(&self) -> Vec<PermissionMode> {
+        ["ask", "edit"]
+            .into_iter()
+            .map(|id| PermissionMode {
+                id: id.into(),
+                label: id.into(),
+                description: None,
+            })
+            .collect()
+    }
     async fn permission_modes(&self, session: &str) -> Option<SessionPermissions> {
         Some(SessionPermissions {
             active_mode: self
@@ -51,17 +63,13 @@ impl AgentConnector for Fake {
                 .get(session)
                 .cloned()
                 .unwrap_or_else(|| "ask".into()),
-            modes: ["ask", "edit"]
-                .into_iter()
-                .map(|id| PermissionMode {
-                    id: id.into(),
-                    label: id.into(),
-                    description: None,
-                })
-                .collect(),
+            modes: self.initial_permission_modes(),
         })
     }
     async fn set_permission_mode(&self, session: &str, mode: &str) -> Result<String> {
+        if self.reject_mode.load(Ordering::SeqCst) {
+            return Err(AgentError::msg("Provider declined mode"));
+        }
         self.permission_updates
             .lock()
             .unwrap()
@@ -143,6 +151,10 @@ impl AgentConnector for Fake {
     async fn cancel(&self, _: &str) -> Result<()> {
         self.cancelled.fetch_add(1, Ordering::SeqCst);
         self.release.notify_one();
+        Ok(())
+    }
+    async fn close_session(&self, _: &str) -> Result<()> {
+        self.closed.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn dispose(&self) -> Result<()> {
@@ -614,4 +626,35 @@ async fn configuration_allowlists_apply_to_catalog_sessions_and_turns() {
         Some("approved")
     );
     assert_eq!(recorded.as_ref().unwrap().effort.as_deref(), Some("medium"));
+}
+
+#[tokio::test]
+async fn initial_permission_rejection_does_not_leave_a_live_session() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.reject_mode.store(true, Ordering::SeqCst);
+    let runtime = AgentRuntime::with_connectors(RuntimeConfig::default(), connectors(fake.clone()))
+        .await
+        .unwrap();
+    let (sink, _events) = mpsc::unbounded_channel();
+    let mut request = json!({"provider":"codex","applicationId":"test","cwd":dir.path(),"permissionMode":"unknown"});
+    assert!(runtime
+        .handle("session/create", request.clone(), sink.clone())
+        .await
+        .is_err());
+    assert_eq!(fake.created.load(Ordering::SeqCst), 0);
+    request["permissionMode"] = json!("edit");
+    assert!(runtime
+        .handle("session/create", request, sink)
+        .await
+        .is_err());
+    assert_eq!(fake.created.load(Ordering::SeqCst), 1);
+    assert_eq!(fake.closed.load(Ordering::SeqCst), 1);
+    assert!(runtime
+        .list_sessions(Provider::Codex, "test", false)
+        .await
+        .unwrap()
+        .is_empty());
 }

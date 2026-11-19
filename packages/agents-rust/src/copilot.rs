@@ -585,6 +585,13 @@ impl AgentConnector for CopilotConnector {
         self.settle(id, true).await;
         session.abort().await.map_err(sdk_error)
     }
+    async fn close_session(&self, session: &str) -> Result<()> {
+        let session = self.sessions.lock().await.remove(session);
+        if let Some(session) = session {
+            session.disconnect().await.map_err(sdk_error)?;
+        }
+        Ok(())
+    }
     async fn dispose(&self) -> Result<()> {
         let _guard = self.lifecycle.lock().await;
         if self.disposed.swap(true, Ordering::SeqCst) {

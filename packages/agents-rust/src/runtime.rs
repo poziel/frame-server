@@ -278,6 +278,13 @@ impl AgentRuntime {
         )?;
         if let Some(mode) = permission {
             self.validate_permission(provider, mode)?;
+            if !connector
+                .initial_permission_modes()
+                .iter()
+                .any(|choice| choice.id == mode)
+            {
+                return Err(AgentError::Unsupported("initial permission mode".into()));
+            }
         }
         let cwd = tokio::fs::canonicalize(&options.cwd).await?;
         if !cwd.is_dir() {
@@ -326,30 +333,38 @@ impl AgentRuntime {
         }
         let model = options.model.clone();
         let info = connector.create_configured_session(options, effort).await?;
-        if let Some(mode) = permission {
-            let negotiated = connector
-                .permission_modes(&info.id)
-                .await
-                .ok_or_else(|| AgentError::Unsupported("initial permission mode".into()))?;
-            if negotiated.active_mode != mode
-                && connector.set_permission_mode(&info.id, mode).await? != mode
-            {
-                return Err(AgentError::msg(
-                    "Provider did not confirm requested permission mode",
-                ));
+        let confirmed = async {
+            if let Some(mode) = permission {
+                let negotiated = connector
+                    .permission_modes(&info.id)
+                    .await
+                    .ok_or_else(|| AgentError::Unsupported("initial permission mode".into()))?;
+                if negotiated.active_mode != mode
+                    && connector.set_permission_mode(&info.id, mode).await? != mode
+                {
+                    return Err(AgentError::msg(
+                        "Provider did not confirm requested permission mode",
+                    ));
+                }
             }
+            if self
+                .provider_policy(provider)?
+                .and_then(|policy| policy.permission_modes.as_ref())
+                .is_some()
+            {
+                let confirmed = connector.permission_modes(&info.id).await.ok_or_else(|| {
+                    AgentError::msg("Provider did not confirm an allowed permission mode")
+                })?;
+                self.validate_permission(provider, &confirmed.active_mode)?;
+            }
+            self.check()?;
+            Ok(())
         }
-        if self
-            .provider_policy(provider)?
-            .and_then(|policy| policy.permission_modes.as_ref())
-            .is_some()
-        {
-            let confirmed = connector.permission_modes(&info.id).await.ok_or_else(|| {
-                AgentError::msg("Provider did not confirm an allowed permission mode")
-            })?;
-            self.validate_permission(provider, &confirmed.active_mode)?;
+        .await;
+        if let Err(error) = confirmed {
+            let _ = connector.close_session(&info.id).await;
+            return Err(error);
         }
-        self.check()?;
         let handle = SessionHandle {
             session_id: uuid::Uuid::new_v4().to_string(),
             provider_session_id: info.id.clone(),
@@ -620,7 +635,11 @@ impl AgentRuntime {
             status: "complete".into(),
             error: None,
         });
-        live.active.lock().await.take();
+        let mut active = live.active.lock().await;
+        active.take();
+        if self.config.agent_configuration.is_some() && !self.live.lock().await.contains_key(id) {
+            let _ = connector.close_session(provider_id).await;
+        }
         emit(&sink, id, turn, event);
         result
     }
@@ -662,6 +681,10 @@ impl AgentRuntime {
         self.live.lock().await.remove(id);
         if let Some(active) = active.as_ref() {
             let _ = active.cancel.send(true);
+        } else if self.config.agent_configuration.is_some() {
+            self.connector(live.handle.provider)?
+                .close_session(&live.handle.provider_session_id)
+                .await?;
         }
         Ok(())
     }

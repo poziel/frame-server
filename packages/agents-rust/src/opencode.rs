@@ -730,6 +730,10 @@ impl AgentConnector for OpenCodeConnector {
             })?;
         Ok(())
     }
+    async fn close_session(&self, session: &str) -> Result<()> {
+        self.state.lock().await.options.remove(session);
+        Ok(())
+    }
     async fn dispose(&self) -> Result<()> {
         // Disconnect only this host's ephemeral MCP servers, leaving the external server alive.
         let directories = std::mem::take(&mut self.state.lock().await.mcp_directories);

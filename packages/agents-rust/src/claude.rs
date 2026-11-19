@@ -248,6 +248,14 @@ impl AgentConnector for ClaudeConnector {
         }
         Ok(())
     }
+    async fn close_session(&self, session: &str) -> Result<()> {
+        self.permissions.lock().await.remove(session);
+        if let Some(rpc) = self.rpc.get() {
+            rpc.request("session/close", json!({"sessionId":session}))
+                .await?;
+        }
+        Ok(())
+    }
     async fn dispose(&self) -> Result<()> {
         self.disposed.store(true, Ordering::Release);
         if let Some(rpc) = self.rpc.get() {
