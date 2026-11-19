@@ -262,6 +262,53 @@ impl CopilotConnector {
         hub.pending.retain(|_, p| p.session != id);
     }
 }
+fn configuration_catalog(value: &Value, has_auto: bool) -> Vec<ConfigurationModel> {
+    let mut choices: Vec<_> = model_catalog(value, "id", "name")
+        .into_iter()
+        .map(|model| {
+            let native = value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["id"] == model.id);
+            let efforts = native
+                .and_then(|entry| entry["supportedReasoningEfforts"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| effort.as_str().map(str::to_owned))
+                .collect();
+            let default_effort = native
+                .and_then(|entry| entry["defaultReasoningEffort"].as_str())
+                .map(str::to_owned);
+            ConfigurationModel {
+                id: model.id,
+                label: model.label,
+                efforts,
+                effort_required: false,
+                default_effort,
+            }
+        })
+        .collect();
+    if has_auto && !choices.iter().any(|model| model.id == "auto") {
+        choices.insert(
+            0,
+            ConfigurationModel {
+                id: "auto".into(),
+                label: "Auto".into(),
+                // The Auto catalog describes routing tiers, not reasoning levels.
+                // Use the standard levels accepted by the native effort setter.
+                efforts: ["low", "medium", "high"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                effort_required: false,
+                default_effort: None,
+            },
+        );
+    }
+    choices
+}
+
 fn sdk_error(error: impl std::fmt::Display) -> AgentError {
     AgentError::msg(format!("Copilot SDK: {error}"))
 }
@@ -366,40 +413,19 @@ impl AgentConnector for CopilotConnector {
         true
     }
     async fn configuration_models(&self) -> Result<Vec<ConfigurationModel>> {
-        let models = self
+        let catalogue = self
             .client()
             .await?
-            .list_models()
+            .rpc()
+            .models()
+            .list()
             .await
             .map_err(sdk_error)?;
-        let value = serde_json::to_value(models)?;
-        let available = model_catalog(&value, "id", "name");
-        Ok(available
-            .into_iter()
-            .map(|model| {
-                let native = value
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|entry| entry["id"] == model.id);
-                let efforts = native
-                    .and_then(|entry| entry["supportedReasoningEfforts"].as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|effort| effort.as_str().map(str::to_owned))
-                    .collect();
-                let default_effort = native
-                    .and_then(|entry| entry["defaultReasoningEffort"].as_str())
-                    .map(str::to_owned);
-                ConfigurationModel {
-                    id: model.id,
-                    label: model.label,
-                    efforts,
-                    effort_required: false,
-                    default_effort,
-                }
-            })
-            .collect())
+        // list_models() drops the Auto metadata, which can be the only available choice.
+        Ok(configuration_catalog(
+            &serde_json::to_value(catalogue.models)?,
+            catalogue.auto.is_some(),
+        ))
     }
     async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
         Ok(self
@@ -464,10 +490,31 @@ impl AgentConnector for CopilotConnector {
                 return Ok(());
             }
             if let Some(model) = configuration.model {
-                session.set_model(&model, Some(sdk::SetModelOptions {
-                    reasoning_effort: configuration.effort,
-                    ..Default::default()
-                })).await.map_err(sdk_error)?;
+                let rpc = session.rpc();
+                let models = rpc.model();
+                let current = models.get_current().await.map_err(sdk_error)?;
+                let model_changed = current.model_id.as_deref() != Some(model.as_str());
+                if configuration.effort.is_none() && current.reasoning_effort.is_some() {
+                    // The typed model switch omits absent values. An explicit null clears the override.
+                    session.client().call("session.model.switchTo", Some(serde_json::json!({
+                        "sessionId": session.id().to_string(),
+                        "modelId": model,
+                        "reasoningEffort": null,
+                    }))).await.map_err(sdk_error)?;
+                } else if model_changed {
+                    session.set_model(&model, None).await.map_err(sdk_error)?;
+                }
+                if let Some(effort) = configuration.effort {
+                    // A model switch can reset Auto's effort. Apply the level after switching.
+                    if model_changed || current.reasoning_effort.as_deref() != Some(effort.as_str()) {
+                        let confirmed = models.set_reasoning_effort(sdk::rpc::ModelSetReasoningEffortRequest {
+                            reasoning_effort: effort.clone(),
+                        }).await.map_err(sdk_error)?;
+                        if confirmed.reasoning_effort != effort {
+                            return Err(AgentError::msg("Copilot did not confirm the requested effort"));
+                        }
+                    }
+                }
             }
             if *stopped.borrow() {
                 return Ok(());
@@ -1101,4 +1148,19 @@ mod canonical_wire_tests {
             assert!(matches!(&events[0],EventKind::Message{phase,..}if phase==expected));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn copilot_catalog_shows_auto_when_the_runtime_advertises_it_separately() {
+    let choices = configuration_catalog(&json!([]), true);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].id, "auto");
+    assert_eq!(choices[0].efforts, ["low", "medium", "high"]);
+    assert!(configuration_catalog(&json!([]), false).is_empty());
+
+    let actual = json!([{"id":"auto","name":"Auto","supportedReasoningEfforts":["high"]}]);
+    let choices = configuration_catalog(&actual, true);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].efforts, ["high"]);
 }

@@ -225,6 +225,10 @@ are available only after session creation.
 }
 ```
 
+Copilot’s model catalog can advertise Auto separately from named models. Frame
+Server includes Auto when the runtime offers it and applies explicit reasoning
+effort through Copilot’s session effort API.
+
 The response includes provider IDs, models and their efforts, permission
 choices, and the supported timing of model and effort changes. The same
 policy governs session creation, live permission changes, and turn overrides.
