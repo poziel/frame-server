@@ -377,7 +377,12 @@ impl AgentRuntime {
                     if started.load(Ordering::Acquire) {
                         // Keep polling send while cancellation runs: connectors must
                         // finish in-flight starts, settle requests and drain output.
-                        let cleanup=tokio::time::timeout(Duration::from_secs(5),async {
+                        // OpenCode waits for model or tool activity before it can abort.
+                        let timeout = match live.handle.provider {
+                            Provider::Opencode => Duration::from_secs(30),
+                            _ => Duration::from_secs(5),
+                        };
+                        let cleanup=tokio::time::timeout(timeout,async {
                             tokio::join!(connector.cancel(provider_id),&mut work)
                         }).await;
                         if !matches!(cleanup,Ok((Ok(()),_))) {

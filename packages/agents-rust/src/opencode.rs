@@ -48,9 +48,16 @@ struct Pending {
     session: String,
     questions: Option<Vec<Question>>,
 }
+#[derive(Clone)]
+struct ActiveTurn {
+    stop: watch::Sender<bool>,
+    started: watch::Receiver<bool>,
+    settled: watch::Receiver<bool>,
+    cancelling: Arc<AtomicBool>,
+}
 struct State {
     options: HashMap<String, SessionOptions>,
-    active: HashMap<String, watch::Sender<bool>>,
+    active: HashMap<String, ActiveTurn>,
     pending: HashMap<String, Pending>,
     mcp_directories: std::collections::HashSet<String>,
 }
@@ -492,36 +499,80 @@ impl AgentConnector for OpenCodeConnector {
         Ok(models)
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()> {
-        let options = self.options(session).await?;
+        validate_id(session)?;
         let (stop, mut stopped) = watch::channel(false);
-        {
+        let (mark_started, started) = watch::channel(false);
+        let (mark_settled, settled) = watch::channel(false);
+        let cancelling = Arc::new(AtomicBool::new(false));
+        let options = {
             let mut state = self.state.lock().await;
+            let options = state.options.get(session).cloned().ok_or_else(|| {
+                AgentError::msg("Session must be created or resumed on this connector")
+            })?;
             if state.active.contains_key(session) {
                 return Err(AgentError::msg(
                     "OpenCode session already has an active turn",
                 ));
             }
-            state.active.insert(session.into(), stop);
-        }
+            state.active.insert(
+                session.into(),
+                ActiveTurn {
+                    stop,
+                    started,
+                    settled,
+                    cancelling: cancelling.clone(),
+                },
+            );
+            options
+        };
         let mut aborted = stopped.clone();
         let result = tokio::select! {
             _ = aborted.changed() => { emit(&sink,session,&prompt.turn_id,EventKind::Completed{status:"cancelled".into(),error:None}); Ok(()) },
             result = async {
             let response=self.request(Method::GET,"event",Some(&options.cwd))?.header("Accept","text/event-stream").send().await?.error_for_status()?;
             let mut stream=response.bytes_stream(); let mut parser=Sse::default(); let mut parts=HashMap::new();
-            let message_id=format!("msg_{}",uuid::Uuid::new_v4().simple()); parts.insert(format!("message:{message_id}"),"user".into()); let mut body=json!({"messageID":message_id,"parts":prompt.parts(Provider::Opencode)});
+            // OpenCode uses its ascending IDs to order session messages.
+            let mut body=json!({"parts":prompt.parts(Provider::Opencode)});
             if let Some(system)=&options.system_prompt {body["system"]=json!(system);}
             if let Some(model)=&options.model { let (provider,model)=model.split_once('/').ok_or_else(||AgentError::msg("OpenCode model must be providerID/modelID"))?; body["model"]=json!({"providerID":provider,"modelID":model}); }
             self.request(Method::POST,&format!("session/{session}/prompt_async"),Some(&options.cwd))?.json(&body).send().await?.error_for_status()?;
             loop { tokio::select! {
                 _=stopped.changed()=> { emit(&sink,session,&prompt.turn_id,EventKind::Completed{status:"cancelled".into(),error:None}); return Ok(()); }
-                chunk=stream.next()=> { match chunk { Some(chunk)=>for event in parser.push(&chunk?)? { if self.event(session,&prompt.turn_id,&sink,event,&mut parts).await? { return Ok(()); } }, None=>return Err(AgentError::msg("OpenCode event stream closed before session completion")) } }
+                chunk=stream.next()=> { match chunk { Some(chunk)=>for event in parser.push(&chunk?)? {
+                    let properties = &event["properties"];
+                    let activity = match event["type"].as_str() {
+                        Some("message.part.updated") => {
+                            properties["part"]["sessionID"] == session &&
+                                properties["part"]["type"] == "step-start"
+                        }
+                        Some("message.part.delta" | "permission.asked" | "question.asked") => {
+                            properties["sessionID"] == session
+                        }
+                        _ => false,
+                    };
+                    if activity && !*mark_started.borrow() {
+                        mark_started.send_replace(true);
+                    }
+                    if cancelling.load(Ordering::Acquire) {
+                        if properties["sessionID"] == session && event["type"] == "session.idle" {
+                            emit(&sink, session, &prompt.turn_id, EventKind::Completed {
+                                status: "cancelled".into(), error: None,
+                            });
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    if self.event(session,&prompt.turn_id,&sink,event,&mut parts).await? { return Ok(()); }
+                }, None=>return Err(AgentError::msg("OpenCode event stream closed before session completion")) } }
             }}
         } => result,
         };
         let mut state = self.state.lock().await;
         state.active.remove(session);
         state.pending.retain(|_, p| p.session != session);
+        if result.is_ok() {
+            mark_settled.send_replace(true);
+        }
         result
     }
     async fn respond(
@@ -620,17 +671,28 @@ impl AgentConnector for OpenCodeConnector {
     }
     async fn cancel(&self, session: &str) -> Result<()> {
         let options = self.options(session).await?;
-        self.request(
-            Method::POST,
-            &format!("session/{session}/abort"),
-            Some(&options.cwd),
-        )?
-        .send()
-        .await?
-        .error_for_status()?;
-        if let Some(stop) = self.state.lock().await.active.get(session) {
-            let _ = stop.send(true);
+        let Some(mut turn) = self.state.lock().await.active.get(session).cloned() else {
+            return Ok(());
+        };
+        // OpenCode reports busy during setup. Wait for model or tool activity
+        // because an abort during setup can stall in the provider.
+        if turn.started.wait_for(|started| *started).await.is_ok() && !*turn.settled.borrow() {
+            turn.cancelling.store(true, Ordering::Release);
+            self.request(
+                Method::POST,
+                &format!("session/{session}/abort"),
+                Some(&options.cwd),
+            )?
+            .send()
+            .await?
+            .error_for_status()?;
         }
+        turn.settled
+            .wait_for(|settled| *settled)
+            .await
+            .map_err(|_| {
+                AgentError::msg("Could not confirm OpenCode finished cancelling the turn")
+            })?;
         Ok(())
     }
     async fn dispose(&self) -> Result<()> {
@@ -648,8 +710,8 @@ impl AgentConnector for OpenCodeConnector {
         }
         self.disposed.store(true, Ordering::SeqCst);
         let mut state = self.state.lock().await;
-        for (_, stop) in state.active.drain() {
-            let _ = stop.send(true);
+        for (_, turn) in state.active.drain() {
+            let _ = turn.stop.send(true);
         }
         state.pending.clear();
         state.options.clear();
@@ -762,6 +824,95 @@ mod http_tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn stop_waits_until_queued_prompt_is_abortable() {
+        use std::time::Duration;
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connector = OpenCodeConnector::new(ConnectorConfig {
+            endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+            ..Default::default()
+        });
+        connector.state.lock().await.options.insert(
+            "ses_test".into(),
+            SessionOptions {
+                cwd: "/work".into(),
+                model: None,
+                system_prompt: None,
+                resume_id: None,
+            },
+        );
+        let (queued, ready) = oneshot::channel();
+        let peer = async {
+            let (mut events, _) = listener.accept().await.unwrap();
+            assert!(request(&mut events).await.starts_with("GET /event?"));
+            events
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await
+                .unwrap();
+            let (mut prompt, _) = listener.accept().await.unwrap();
+            assert!(request(&mut prompt)
+                .await
+                .starts_with("POST /session/ses_test/prompt_async?"));
+            prompt
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            queued.send(()).unwrap();
+            assert!(timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err());
+            events.write_all(b"data: {\"type\":\"session.status\",\"properties\":{\"sessionID\":\"ses_test\",\"status\":{\"type\":\"busy\"}}}\n\n").await.unwrap();
+            assert!(timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err());
+            events.write_all(b"data: {\"type\":\"message.part.updated\",\"properties\":{\"part\":{\"sessionID\":\"ses_test\",\"type\":\"step-start\"}}}\n\n").await.unwrap();
+            let (mut abort, _) = listener.accept().await.unwrap();
+            assert!(request(&mut abort)
+                .await
+                .starts_with("POST /session/ses_test/abort?"));
+            abort
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntrue")
+                .await
+                .unwrap();
+            drop(abort);
+            events.write_all(b"data: {\"type\":\"message.part.delta\",\"properties\":{\"sessionID\":\"ses_test\",\"messageID\":\"old\",\"partID\":\"old-part\",\"field\":\"text\",\"delta\":\"late\"}}\n\n").await.unwrap();
+            let mut buffer = [0; 1];
+            assert!(timeout(Duration::from_millis(50), events.read(&mut buffer))
+                .await
+                .is_err());
+            events.write_all(b"data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses_test\"}}\n\n").await.unwrap();
+            let _ = events.read(&mut buffer).await;
+        };
+        let (sink, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let send = connector.send(
+            "ses_test",
+            Prompt {
+                images: vec![],
+                text: "hello".into(),
+                turn_id: "turn".into(),
+            },
+            sink,
+        );
+        let cancel = async {
+            ready.await.unwrap();
+            connector.cancel("ses_test").await.unwrap();
+        };
+        let (result, _, _) = timeout(Duration::from_secs(3), async {
+            tokio::join!(send, cancel, peer)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(&event.event, EventKind::Completed {status, ..} if status == "cancelled")));
+        assert!(events
+            .iter()
+            .all(|event| !matches!(event.event, EventKind::Message { .. })));
+    }
     #[tokio::test]
     async fn subscribes_before_prompt_and_waits_for_session_idle() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -783,6 +934,7 @@ mod http_tests {
             let req = request(&mut prompt).await;
             assert!(req.starts_with("POST /session/ses_test/prompt_async?directory="));
             assert!(req.contains("hello"));
+            assert!(!req.contains("\"messageID\""));
             assert!(req.contains("data:image/png;base64,cG5n"));
             prompt
                 .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
