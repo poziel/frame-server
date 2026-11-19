@@ -371,6 +371,9 @@ impl AgentConnector for CodexConnector {
     fn can_configure_turn(&self) -> bool {
         true
     }
+    fn can_configure_speed(&self) -> bool {
+        true
+    }
     async fn configuration_models(&self) -> Result<Vec<ConfigurationModel>> {
         let rpc = self.connection().await?;
         let mut models = Vec::new();
@@ -403,6 +406,7 @@ impl AgentConnector for CodexConnector {
                                     choice["reasoningEffort"].as_str().map(str::to_owned)
                                 })
                                 .collect(),
+                            speeds: codex_speeds(model),
                             effort_required: false,
                             default_effort: model["defaultReasoningEffort"]
                                 .as_str()
@@ -486,6 +490,9 @@ impl AgentConnector for CodexConnector {
             }
             if let Some(effort) = configuration.effort {
                 params["effort"] = json!(effort);
+            }
+            if let Some(speed) = configuration.speed {
+                params["serviceTierForTurn"] = json!(speed);
             }
             let result = rpc.request("turn/start", params).await?;
             let turn = result["turn"]["id"]
@@ -926,4 +933,39 @@ mod control_wire_tests {
             connector.dispose().await.unwrap();
         }
     }
+}
+
+/// Exposes accelerated tiers with an explicit path back to standard speed.
+fn codex_speeds(model: &Value) -> Vec<ConfigurationSpeed> {
+    let mut speeds: Vec<_> = model["serviceTiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| {
+            let id = tier["id"].as_str()?;
+            let label = match id {
+                "fast" | "priority" => "Fast",
+                "ultrafast" => "Ultrafast",
+                _ => return None,
+            };
+            Some(ConfigurationSpeed {
+                id: id.into(),
+                label: tier["name"].as_str().unwrap_or(label).into(),
+                description: tier["description"].as_str().unwrap_or_default().into(),
+                accelerated: true,
+            })
+        })
+        .collect();
+    if !speeds.is_empty() {
+        speeds.insert(
+            0,
+            ConfigurationSpeed {
+                id: "default".into(),
+                label: "Standard".into(),
+                description: String::new(),
+                accelerated: false,
+            },
+        );
+    }
+    speeds
 }

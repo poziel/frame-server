@@ -153,6 +153,7 @@ impl OpenCodeConnector {
                             .collect(),
                         effort_required: false,
                         default_effort: None,
+                        speeds: Vec::new(),
                         label: format!(
                             "{} · {}",
                             provider["name"].as_str().unwrap_or(supplier),
@@ -1018,6 +1019,7 @@ mod http_tests {
                 TurnConfiguration {
                     model: Some("example/model".into()),
                     effort: Some("high".into()),
+                    speed: None,
                 },
             ),
         )

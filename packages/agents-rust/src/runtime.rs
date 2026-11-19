@@ -227,9 +227,39 @@ impl AgentRuntime {
                 Some(models) => models.clone(),
                 None => connector.configuration_models().await.unwrap_or_default(),
             };
+            let can_configure_speed = connector.can_configure_speed();
+            let discovered_speeds = if can_configure_speed
+                && policy.models.is_some()
+                && models.iter().any(|model| !model.speeds.is_empty())
+            {
+                connector.configuration_models().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let next_turn = connector.can_configure_turn();
             let session_effort = connector.can_configure_session_effort();
             for model in &mut models {
+                if !can_configure_speed {
+                    model.speeds.clear();
+                } else if policy.models.is_some() {
+                    let approved = std::mem::take(&mut model.speeds);
+                    if let Some(native) =
+                        discovered_speeds.iter().find(|entry| entry.id == model.id)
+                    {
+                        model.speeds = native
+                            .speeds
+                            .iter()
+                            .filter(|speed| {
+                                speed.id == "default"
+                                    || approved.iter().any(|item| item.id == speed.id)
+                            })
+                            .cloned()
+                            .collect();
+                        if !model.speeds.iter().any(|speed| speed.accelerated) {
+                            model.speeds.clear();
+                        }
+                    }
+                }
                 if next_turn || session_effort {
                     model.effort_required |= policy.models.is_some() && !model.efforts.is_empty();
                 } else {
@@ -561,6 +591,31 @@ impl AgentRuntime {
         )?;
         if configuration.effort.is_some() && configuration.model.is_none() {
             return Err(AgentError::msg("An explicit model is required with effort"));
+        }
+        if let Some(speed) = configuration.speed.as_deref() {
+            if !connector.can_configure_speed() || configuration.model.is_none() {
+                return Err(AgentError::Unsupported(
+                    "speed for the selected model and operation".into(),
+                ));
+            }
+            let approved = self
+                .provider_policy(provider)?
+                .and_then(|policy| policy.models.as_ref());
+            if speed != "default"
+                && approved.is_some_and(|models| {
+                    !models.iter().any(|entry| {
+                        Some(entry.id.as_str()) == model
+                            && entry.speeds.iter().any(|item| item.id == speed)
+                    })
+                })
+            {
+                return Err(AgentError::msg("Choose a speed tier approved by the host"));
+            }
+            if !connector.configuration_models().await?.iter().any(|entry| {
+                Some(entry.id.as_str()) == model && entry.speeds.iter().any(|tier| tier.id == speed)
+            }) {
+                return Err(AgentError::msg("Speed tier is unavailable for this model"));
+            }
         }
         if prompt.turn_id.trim().is_empty() || prompt.text.trim().is_empty() {
             return Err(AgentError::msg("Prompt and turn ID cannot be empty"));

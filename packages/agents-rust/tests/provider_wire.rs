@@ -49,9 +49,18 @@ async fn exercise(provider: Provider, scenario: &str) {
     let (sink, mut events) = mpsc::unbounded_channel();
     let sending = connector.clone();
     let with_images = scenario == "images";
+    let with_speed = scenario == "speed";
+    if with_speed {
+        let models = connector.configuration_models().await.unwrap();
+        assert_eq!(models[0].speeds[0].id, "default");
+        assert!(!models[0].speeds[0].accelerated);
+        assert_eq!(models[0].speeds[1].id, "priority");
+        assert!(models[0].speeds[1].accelerated);
+        assert_eq!(models[0].speeds.len(), 2);
+    }
     let task = tokio::spawn(async move {
         sending
-            .send(
+            .send_configured(
                 "s1",
                 Prompt {
                     images: if with_images {
@@ -67,6 +76,11 @@ async fn exercise(provider: Provider, scenario: &str) {
                     turn_id: "host-turn".into(),
                 },
                 sink,
+                TurnConfiguration {
+                    model: with_speed.then(|| "test-model".into()),
+                    speed: with_speed.then(|| "priority".into()),
+                    ..Default::default()
+                },
             )
             .await
     });
@@ -164,6 +178,10 @@ async fn exercise(provider: Provider, scenario: &str) {
 #[tokio::test]
 async fn codex_stream_create_resume_and_history() {
     exercise(Provider::Codex, "stream").await;
+}
+#[tokio::test]
+async fn codex_discovers_and_sends_per_turn_speed_tiers() {
+    exercise(Provider::Codex, "speed").await;
 }
 #[tokio::test]
 async fn codex_sends_reference_image_paths() {

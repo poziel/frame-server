@@ -286,6 +286,7 @@ fn configuration_catalog(value: &Value, has_auto: bool) -> Vec<ConfigurationMode
                 efforts,
                 effort_required: false,
                 default_effort,
+                speeds: Vec::new(),
             }
         })
         .collect();
@@ -303,6 +304,7 @@ fn configuration_catalog(value: &Value, has_auto: bool) -> Vec<ConfigurationMode
                     .collect(),
                 effort_required: false,
                 default_effort: None,
+                speeds: Vec::new(),
             },
         );
     }

@@ -84,15 +84,25 @@ for line in sys.stdin:
         else:
             assert p == {}
             reply(request, [{"id": "history", "title": "Earlier", "cwd": "test-workspace"}])
+    elif method == "model/list":
+        assert provider == "codex" and scenario == "speed"
+        assert p == {"limit": 100, "cursor": None, "includeHidden": False}
+        reply(request, {"data": [{"model": "test-model", "serviceTiers": [
+            {"id": "priority", "name": "Fast", "description": "Higher usage"},
+            {"id": "flex", "name": "Flex", "description": "Slower"},
+        ]}], "nextCursor": None})
     elif method in ("turn/start", "turn/send"):
         assert created == 2
         send_request = request
         if provider == "codex":
             inputs = [{"type":"text","text":"test prompt"}]
             if scenario == "images": inputs.append({"type":"localImage","path":"/references/image.png"})
-            assert p == {"threadId": "s1", "input": inputs, "approvalPolicy": "on-request",
-                         "approvalsReviewer": "user",
-                         "sandboxPolicy": {"type": "readOnly", "networkAccess": False}}, p
+            expected = {"threadId": "s1", "input": inputs, "approvalPolicy": "on-request",
+                        "approvalsReviewer": "user",
+                        "sandboxPolicy": {"type": "readOnly", "networkAccess": False}}
+            if scenario == "speed":
+                expected.update(model="test-model", serviceTierForTurn="priority")
+            assert p == expected, p
             reply(request, {"turn": {"id": "native-turn"}})
             out({"method": "item/agentMessage/delta", "params": {"threadId": "other", "turnId": "native-turn", "itemId": "bad", "delta": "LEAK"}})
             out({"method": "item/agentMessage/delta", "params": {"threadId": "s1", "turnId": "old-turn", "itemId": "bad", "delta": "STALE"}})
@@ -108,7 +118,7 @@ for line in sys.stdin:
             event("message", id="m", text="Hello world", phase="final", delta=False)
         if scenario == "disconnect":
             sys.exit(0)
-        if scenario in ("stream", "images"):
+        if scenario in ("stream", "images", "speed"):
             finish()
         elif provider == "codex":
             out({"id": 900, "method": "item/tool/requestUserInput", "params": {"threadId": "s1", "turnId": "native-turn", "questions": [{"id": "style", "question": "Style?", "isOther": True, "options": [{"label": "Pixel", "description": "Small"}]}]}})

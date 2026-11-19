@@ -239,6 +239,14 @@ confirmed by the provider. The app can use `model` and `effort` on
 effort goes on `session/create` with an explicit model. The npm and NuGet
 hosts forward these fields through the same JSONL transport.
 
+Codex models can advertise a separate list of speed tiers. Pass an advertised
+speed ID as the optional `speed` field on `turn/send` with an explicit model.
+Frame Server applies it only to that turn. The `default` tier requests standard
+speed. With a host model allowlist, opt a model into accelerated tiers by
+including the approved IDs in its `speeds` array (for example
+`[{"id":"priority","label":"Fast"}]`). The catalog intersects those IDs
+with the native model catalog.
+
 ## Frame integration and boundaries
 
 Use `createJsonLineAgentConnection` with a host-provided `AgentLineTransport`, then `createAgentChatSession` with that connection and session options. These helpers do not spawn native processes or register shell views. The resulting chat can be embedded or registered explicitly using the existing chat view API.

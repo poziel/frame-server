@@ -341,6 +341,9 @@ pub trait AgentConnector: Send + Sync {
     }
     async fn send(&self, session: &str, prompt: Prompt, sink: EventSink) -> Result<()>;
     /// Whether model and effort overrides can be applied to an existing session.
+    fn can_configure_speed(&self) -> bool {
+        false
+    }
     fn can_configure_turn(&self) -> bool {
         false
     }
@@ -404,6 +407,19 @@ pub struct ConfigurationModel {
     pub effort_required: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<ConfigurationSpeed>,
+}
+
+/// A native per-turn service tier available for a model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigurationSpeed {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default)]
+    pub accelerated: bool,
 }
 
 /// A trusted catalog and optional allowlists for a provider.
@@ -421,6 +437,7 @@ pub struct ProviderConfiguration {
 pub struct TurnConfiguration {
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub speed: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
