@@ -8,7 +8,8 @@ Run these from the repository root:
 - `cargo run -p frame-agent-connectors --bin frame-agent-server -- --help`
   describes the optional JSONL process entry point.
 
-Runnable example sources live in each package's `examples/` directory, so they
-are also included in that package's source archive. Live provider use requires
+Runnable Rust example sources live in each crate's `examples/` directory and
+ship in its source archive. [Node.js and .NET agent examples](agent-hosts/README.md)
+use the locally packed libraries and the same agent protocol. Live provider use requires
 explicit host configuration; see the agent package README. Desktop-framework
 examples and bridges belong in Frame's host integration packages.

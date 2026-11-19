@@ -4,7 +4,7 @@
 
 <h1 align="center">Frame Server</h1>
 
-<p align="center">Terminal sessions and AI agent connectors for Rust application hosts.</p>
+<p align="center">Terminal sessions for Rust and AI agent connectors for Rust, Node.js, and .NET.</p>
 
 <p align="center">
   <a href="https://crates.io/crates/frame-terminal"><img src="https://img.shields.io/crates/v/frame-terminal?style=flat&amp;label=terminal" alt="frame-terminal on crates.io"></a>
@@ -15,8 +15,8 @@
 </p>
 
 Frame Server provides the execution layer behind [Frame](https://github.com/poziel/frame)
-applications. Embed its Rust libraries in your own host, or use the agent
-package's JSONL executable. Each package works independently of Frame's UI,
+applications. Embed its Rust libraries in your own host, or use the Node.js and .NET
+agent packages to run the shared JSONL executable. Each package works independently of Frame's UI,
 Tauri, and Electron.
 
 Your application controls credentials, authorization, process ownership, and
@@ -28,6 +28,8 @@ lifecycle. Constructing an engine or connector starts no shell or provider.
 | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | [`frame-terminal`](https://crates.io/crates/frame-terminal)                 | Discover shells and manage PTY sessions, input/output, resizing, and cleanup                                     | [Quick start](packages/terminal-rust/README.md) · [API](https://docs.rs/frame-terminal)       |
 | [`frame-agent-connectors`](https://crates.io/crates/frame-agent-connectors) | Connect Codex, Claude, Gemini, GitHub Copilot, and OpenCode through a shared Rust runtime or JSONL host protocol | [Quick start](packages/agents-rust/README.md) · [API](https://docs.rs/frame-agent-connectors) |
+| [`@poziel/frame-agent-connectors`](packages/agents-node/README.md) | Run the shared agent server from Node.js | [Local build and example](examples/agent-hosts/README.md) |
+| [`Frame.AgentConnectors`](packages/agents-dotnet/README.md) | Run the shared agent server from .NET | [Local build and example](examples/agent-hosts/README.md) |
 
 ## Install from crates.io
 

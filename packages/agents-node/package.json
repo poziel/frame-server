@@ -1,0 +1,25 @@
+{
+  "name": "@poziel/frame-agent-connectors",
+  "version": "0.1.0",
+  "description": "Host the Frame Server agent protocol from Node.js",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": ["src"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "node --check src/index.mjs && node --check src/agent-host.mjs",
+    "test": "node --test tests/agent-host.test.mjs",
+    "prepack": "npm run build"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/poziel/frame-server.git",
+    "directory": "packages/agents-node"
+  }
+}
