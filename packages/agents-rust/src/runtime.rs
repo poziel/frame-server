@@ -790,7 +790,8 @@ impl AgentRuntime {
         let live = self.session(id).await?;
         let active = live.active.lock().await;
         self.session(id).await?;
-        let native_cleanup = self.config.agent_configuration.is_some();
+        let native_cleanup =
+            self.config.agent_configuration.is_some() || live.starting_permission.is_some();
         if native_cleanup {
             // Keep the provider ID reserved until its native resources have been released.
             live.closing.store(true, Ordering::Release);

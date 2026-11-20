@@ -796,3 +796,43 @@ async fn starting_policy_is_filtered_and_applied_before_session_creation() {
     assert!(runtime.set_permission_mode(id, "edit").await.is_err());
     assert!(fake.permission_updates.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn starting_policy_releases_native_session_before_resume() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({"applicationId":"test"})).unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.starting_only.store(true, Ordering::SeqCst);
+    let runtime = AgentRuntime::with_connectors(config, connectors(fake.clone()))
+        .await
+        .unwrap();
+    let (sink, _events) = mpsc::unbounded_channel();
+    let mut request = json!({
+        "provider":"codex",
+        "applicationId":"test",
+        "cwd":dir.path(),
+        "permissionMode":"edit"
+    });
+    let session = runtime
+        .handle("session/create", request.clone(), sink.clone())
+        .await
+        .unwrap();
+    runtime
+        .close_session(session["sessionId"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fake.closed.load(Ordering::SeqCst), 1);
+
+    request["resumeId"] = session["providerSessionId"].clone();
+    request["permissionMode"] = json!("ask");
+    let resumed = runtime
+        .handle("session/create", request, sink)
+        .await
+        .unwrap();
+    assert_eq!(resumed["providerSessionId"], session["providerSessionId"]);
+    assert_ne!(resumed["sessionId"], session["sessionId"]);
+    assert_eq!(resumed["permissions"]["activeMode"], "ask");
+    assert_eq!(fake.starting_policy.lock().unwrap().as_deref(), Some("ask"));
+}

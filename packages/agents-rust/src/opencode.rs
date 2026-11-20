@@ -473,11 +473,6 @@ impl AgentConnector for OpenCodeConnector {
             ));
         }
         let no_tools = permission == Some("noTools");
-        if no_tools && options.resume_id.is_some() {
-            return Err(AgentError::msg(
-                "OpenCode's Block tools policy requires a fresh session",
-            ));
-        }
         if let Value::Object(servers) = self.config.mcp_configuration(Provider::Opencode) {
             if !servers.is_empty() {
                 self.state
@@ -532,10 +527,16 @@ impl AgentConnector for OpenCodeConnector {
                 ));
             }
         }
-        if no_tools && v["permission"] != json!([{"permission":"*","pattern":"*","action":"deny"}])
-        {
+        let native_blocks_tools =
+            v["permission"] == json!([{"permission":"*","pattern":"*","action":"deny"}]);
+        if no_tools && !native_blocks_tools {
             return Err(AgentError::msg(
-                "OpenCode did not confirm the Block tools policy",
+                "OpenCode did not confirm the Block tools policy. Start a new chat to change it.",
+            ));
+        }
+        if permission == Some("configured") && native_blocks_tools {
+            return Err(AgentError::msg(
+                "OpenCode has Block tools enabled for this session. Start a new chat to change it.",
             ));
         }
         let info = session_info(&v)?;
@@ -1151,6 +1152,54 @@ mod interaction_tests {
 mod canonical_wire_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+    #[tokio::test]
+    async fn resumed_opencode_session_must_match_the_selected_tool_policy() {
+        for (mode, blocked, accepted) in [
+            ("noTools", true, true),
+            ("noTools", false, false),
+            ("configured", true, false),
+            ("configured", false, true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let connector = OpenCodeConnector::new(ConnectorConfig {
+                endpoint: Some(format!("http://{}", listener.local_addr().unwrap())),
+                enable_session_permission_modes: true,
+                ..Default::default()
+            });
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = super::http_tests::request(&mut socket).await;
+                assert!(request.starts_with("GET /session/ses_test?directory="));
+                let rules = if blocked {
+                    json!([{"permission":"*","pattern":"*","action":"deny"}])
+                } else {
+                    json!([])
+                };
+                let body = json!({"id":"ses_test","permission":rules}).to_string();
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let result = connector
+                .create_with_starting_permission(
+                    SessionOptions {
+                        cwd: "/work".into(),
+                        model: None,
+                        system_prompt: None,
+                        resume_id: Some("ses_test".into()),
+                    },
+                    None,
+                    Some(mode),
+                )
+                .await;
+            server.await.unwrap();
+            assert_eq!(result.is_ok(), accepted, "{mode}, blocked={blocked}");
+        }
+    }
+
     #[tokio::test]
     async fn chat_allow_and_deny_reach_opencode_as_once_and_reject() {
         for (decision, expected) in [("allow", "once"), ("deny", "reject")] {
