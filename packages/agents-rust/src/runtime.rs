@@ -55,6 +55,7 @@ struct Live {
     active: Mutex<Option<Active>>,
     closing: AtomicBool,
     model: Option<String>,
+    starting_permission: Option<String>,
 }
 
 pub struct AgentRuntime {
@@ -273,7 +274,13 @@ impl AgentRuntime {
             providers.push(json!({"id":provider,"models":models,"modelRequired":policy.models.is_some(),
                 "modelChange":if next_turn {"nextTurn"} else {"newSession"},
                 "effortChange":if next_turn {"nextTurn"} else if session_effort {"newSession"} else {"none"},
-                "permissions":permissions}));
+                "permissions":permissions,
+                "permissionChange":if connector.starting_permission_default().is_some() {"newSession"} else {"idle"},
+                "defaultPermission":connector.starting_permission_default().filter(|mode| self.validate_permission(*provider, mode).is_ok()).or_else(|| {
+                    connector.starting_permission_default()?;
+                    permissions.first().map(|mode| mode.id.as_str())
+                }),
+                "permissionDescription":connector.fixed_permission_description()}));
         }
         providers.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
         Ok(json!(providers))
@@ -363,8 +370,35 @@ impl AgentRuntime {
             }
         }
         let model = options.model.clone();
-        let info = connector.create_configured_session(options, effort).await?;
+        let starting_permission = if let Some(default) = connector.starting_permission_default() {
+            let requested = permission.or_else(|| {
+                self.validate_permission(provider, default)
+                    .is_ok()
+                    .then_some(default)
+            });
+            let selected = requested
+                .map(str::to_owned)
+                .or_else(|| {
+                    connector
+                        .initial_permission_modes()
+                        .into_iter()
+                        .find(|mode| self.validate_permission(provider, &mode.id).is_ok())
+                        .map(|mode| mode.id)
+                })
+                .ok_or_else(|| {
+                    AgentError::msg("No starting permission policies are allowed by the host")
+                })?;
+            Some(selected)
+        } else {
+            None
+        };
+        let info = connector
+            .create_with_starting_permission(options, effort, starting_permission.as_deref())
+            .await?;
         let confirmed = async {
+            if starting_permission.is_some() {
+                return self.check();
+            }
             if let Some(mode) = permission {
                 let negotiated = connector
                     .permission_modes(&info.id)
@@ -426,6 +460,7 @@ impl AgentRuntime {
                 active: Mutex::new(None),
                 closing: AtomicBool::new(false),
                 model,
+                starting_permission,
             }),
         );
         Ok(handle)
@@ -495,6 +530,19 @@ impl AgentRuntime {
     /// Returns the provider-native choices for the currently live session.
     pub async fn permission_modes(&self, id: &str) -> Result<Option<SessionPermissions>> {
         let live = self.session(id).await?;
+        if let Some(active_mode) = &live.starting_permission {
+            let mut modes = self
+                .connector(live.handle.provider)?
+                .initial_permission_modes();
+            modes.retain(|mode| {
+                self.validate_permission(live.handle.provider, &mode.id)
+                    .is_ok()
+            });
+            return Ok(Some(SessionPermissions {
+                active_mode: active_mode.clone(),
+                modes,
+            }));
+        }
         Ok(self
             .connector(live.handle.provider)?
             .permission_modes(&live.handle.provider_session_id)
@@ -519,6 +567,11 @@ impl AgentRuntime {
             ));
         }
         let connector = self.connector(live.handle.provider)?;
+        if live.starting_permission.is_some() {
+            return Err(AgentError::Unsupported(
+                "Permission changes require a new session".into(),
+            ));
+        }
         self.validate_permission(live.handle.provider, mode)?;
         let session = &live.handle.provider_session_id;
         let permissions = connector
@@ -797,6 +850,14 @@ impl AgentRuntime {
                 let mut result = serde_json::to_value(&handle)?;
                 if let Some(permissions) = self.permission_modes(&handle.session_id).await? {
                     result["permissions"] = serde_json::to_value(permissions)?;
+                    if self
+                        .session(&handle.session_id)
+                        .await?
+                        .starting_permission
+                        .is_some()
+                    {
+                        result["permissions"]["change"] = json!("newSession");
+                    }
                 }
                 Ok(result)
             }

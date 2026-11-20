@@ -3,7 +3,7 @@ use crate::{rpc::RpcClient, types::*};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -64,6 +64,7 @@ pub struct GeminiConnector {
     active: Active,
     pending: Arc<Mutex<HashMap<String, Permission>>>,
     sessions: Mutex<HashMap<String, SessionInfo>>,
+    decline_approvals: Arc<Mutex<HashSet<String>>>,
     models: Mutex<HashMap<String, Vec<AgentModel>>>,
     load: AtomicBool,
     closed: AtomicBool,
@@ -76,6 +77,7 @@ impl GeminiConnector {
             active: Arc::default(),
             pending: Arc::default(),
             sessions: Mutex::default(),
+            decline_approvals: Arc::default(),
             models: Mutex::default(),
             load: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -91,6 +93,7 @@ impl GeminiConnector {
             let client = Arc::downgrade(&rpc);
             let active = self.active.clone();
             let pending = self.pending.clone();
+            let decline_approvals = self.decline_approvals.clone();
             tokio::spawn(async move {
                 while let Ok(message) = incoming.recv().await {
                     let Some(rpc) = client.upgrade() else { break };
@@ -99,6 +102,15 @@ impl GeminiConnector {
                     let params = &message["params"];
                     let session = params["sessionId"].as_str().unwrap_or("");
                     if method == "session/request_permission" {
+                        if decline_approvals.lock().await.contains(session) {
+                            let reject = params["options"].as_array().into_iter().flatten()
+                                .find(|option| option["kind"] == "reject_once")
+                                .and_then(|option| option["optionId"].as_str());
+                            let outcome = reject.map(|id| json!({"outcome":"selected","optionId":id}))
+                                .unwrap_or_else(|| json!({"outcome":"cancelled"}));
+                            let _ = rpc.respond(id, json!({"outcome":outcome})).await;
+                            continue;
+                        }
                         let target = active.lock().await.get(session).cloned();
                         if let Some((turn, sink)) = target {
                             let request_id = id.to_string();
@@ -191,7 +203,44 @@ impl AgentConnector for GeminiConnector {
             ..Default::default()
         }
     }
+    fn starting_permission_default(&self) -> Option<&'static str> {
+        (self.config.enable_session_permission_modes && !self.config.app_tools_only)
+            .then_some("ask")
+    }
+    fn initial_permission_modes(&self) -> Vec<PermissionMode> {
+        if self.starting_permission_default().is_none() {
+            return vec![];
+        }
+        vec![
+            PermissionMode::new("ask", "Ask on approval requests", "Antigravity retains its configured tool policy. Frame asks before approving any ACP permission request."),
+            PermissionMode::new("declineRequests", "Decline approval requests", "Frame declines ACP permission requests. Operations already allowed by Antigravity can still run."),
+        ]
+    }
+    fn fixed_permission_description(&self) -> Option<&'static str> {
+        Some("Gemini uses the configured ACP agent policy. Approval requests are sent to Frame.")
+    }
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
+        self.create_with_starting_permission(options, None, None)
+            .await
+    }
+    async fn create_with_starting_permission(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+    ) -> Result<SessionInfo> {
+        if effort.is_some()
+            || permission.is_some_and(|id| {
+                !self
+                    .initial_permission_modes()
+                    .iter()
+                    .any(|mode| mode.id == id)
+            })
+        {
+            return Err(AgentError::Unsupported(
+                "Gemini starting configuration".into(),
+            ));
+        }
         if self.config.app_tools_only {
             // ACP has no session-level built-in tool allowlist. Do not silently
             // fall back to the ordinary CLI's filesystem and shell access.
@@ -229,6 +278,9 @@ impl AgentConnector for GeminiConnector {
             title: None,
             cwd: Some(options.cwd),
         };
+        if permission == Some("declineRequests") {
+            self.decline_approvals.lock().await.insert(id.clone());
+        }
         self.sessions.lock().await.insert(id, info.clone());
         let mut models = model_catalog(&value["models"]["availableModels"], "modelId", "name");
         if models.is_empty() {
@@ -374,6 +426,8 @@ impl AgentConnector for GeminiConnector {
     }
     async fn close_session(&self, session: &str) -> Result<()> {
         self.models.lock().await.remove(session);
+        self.sessions.lock().await.remove(session);
+        self.decline_approvals.lock().await.remove(session);
         Ok(())
     }
     async fn dispose(&self) -> Result<()> {

@@ -24,6 +24,8 @@ struct Fake {
     reject_mode: AtomicBool,
     closed: AtomicUsize,
     hold_close: AtomicBool,
+    starting_only: AtomicBool,
+    starting_policy: std::sync::Mutex<Option<String>>,
     closing: Notify,
     finish_close: Notify,
 }
@@ -46,6 +48,21 @@ impl AgentConnector for Fake {
             title: Some("Test".into()),
             cwd: Some(options.cwd),
         })
+    }
+    fn starting_permission_default(&self) -> Option<&'static str> {
+        self.starting_only.load(Ordering::SeqCst).then_some("ask")
+    }
+    async fn create_with_starting_permission(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+    ) -> Result<SessionInfo> {
+        if effort.is_some() {
+            return Err(AgentError::Unsupported("fixture session effort".into()));
+        }
+        *self.starting_policy.lock().unwrap() = permission.map(str::to_owned);
+        self.create_session(options).await
     }
     fn initial_permission_modes(&self) -> Vec<PermissionMode> {
         ["ask", "edit"]
@@ -728,4 +745,54 @@ async fn configured_resume_waits_for_native_close() {
         .unwrap();
     assert_eq!(resumed.provider_session_id, session.provider_session_id);
     assert_ne!(resumed.session_id, session.session_id);
+}
+
+#[tokio::test]
+async fn starting_policy_is_filtered_and_applied_before_session_creation() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({
+        "applicationId":"test",
+        "agentConfiguration":{"codex":{"permissionModes":["edit"]}}
+    }))
+    .unwrap();
+    let fake = Arc::new(Fake::default());
+    fake.starting_only.store(true, Ordering::SeqCst);
+    let runtime = AgentRuntime::with_connectors(config, connectors(fake.clone()))
+        .await
+        .unwrap();
+    let (sink, _events) = mpsc::unbounded_channel();
+    let catalog = runtime
+        .handle(
+            "configuration/list",
+            json!({"applicationId":"test"}),
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(catalog[0]["permissionChange"], "newSession");
+    assert_eq!(catalog[0]["defaultPermission"], "edit");
+
+    let mut request = json!({"provider":"codex","applicationId":"test","cwd":dir.path()});
+    request["permissionMode"] = json!("ask");
+    assert!(runtime
+        .handle("session/create", request.clone(), sink.clone())
+        .await
+        .is_err());
+    assert_eq!(fake.created.load(Ordering::SeqCst), 0);
+    request.as_object_mut().unwrap().remove("permissionMode");
+    let session = runtime
+        .handle("session/create", request, sink.clone())
+        .await
+        .unwrap();
+    assert_eq!(session["permissions"]["change"], "newSession");
+    assert_eq!(session["permissions"]["activeMode"], "edit");
+    assert_eq!(
+        fake.starting_policy.lock().unwrap().as_deref(),
+        Some("edit")
+    );
+    let id = session["sessionId"].as_str().unwrap();
+    assert!(runtime.set_permission_mode(id, "edit").await.is_err());
+    assert!(fake.permission_updates.lock().unwrap().is_empty());
 }

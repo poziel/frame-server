@@ -320,6 +320,26 @@ pub trait AgentConnector: Send + Sync {
         }
         self.create_session(options).await
     }
+    /// Default policy for adapters that configure permissions only at creation.
+    fn starting_permission_default(&self) -> Option<&'static str> {
+        None
+    }
+    /// Configures a verified starting policy before exposing a session handle.
+    async fn create_with_starting_permission(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+    ) -> Result<SessionInfo> {
+        if permission.is_some() {
+            return Err(AgentError::Unsupported("starting permission policy".into()));
+        }
+        self.create_configured_session(options, effort).await
+    }
+    /// Brief description when the host has not enabled selectable policies.
+    fn fixed_permission_description(&self) -> Option<&'static str> {
+        None
+    }
     /// Catalog from an already connected session. Hosts must not call this to boot providers.
     async fn list_models(&self, _session: &str) -> Result<Vec<AgentModel>> {
         Err(AgentError::Unsupported("model catalog".into()))
@@ -385,6 +405,17 @@ pub struct PermissionMode {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+impl PermissionMode {
+    /// A policy understood and enforced by its connector.
+    pub(crate) fn new(id: &str, label: &str, description: &str) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            description: Some(description.into()),
+        }
+    }
 }
 
 /// Provider-confirmed mode and the choices exposed to its host.

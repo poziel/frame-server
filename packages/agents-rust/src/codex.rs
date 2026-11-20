@@ -21,6 +21,7 @@ pub struct CodexConnector {
     pending: Mutex<HashMap<(String, String), Pending>>,
     turns: Mutex<HashMap<String, String>>,
     cancelled: Mutex<HashSet<String>>,
+    no_escalation: Mutex<HashSet<String>>,
     disposed: AtomicBool,
 }
 impl CodexConnector {
@@ -31,6 +32,7 @@ impl CodexConnector {
             pending: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
+            no_escalation: Mutex::new(HashSet::new()),
             disposed: AtomicBool::new(false),
         }
     }
@@ -311,7 +313,49 @@ impl AgentConnector for CodexConnector {
             artifacts: false,
         }
     }
+    fn starting_permission_default(&self) -> Option<&'static str> {
+        (self.config.enable_session_permission_modes && !self.config.app_tools_only)
+            .then_some("onRequest")
+    }
+    fn initial_permission_modes(&self) -> Vec<PermissionMode> {
+        if self.starting_permission_default().is_none() {
+            return vec![];
+        }
+        vec![
+            PermissionMode::new("onRequest", "Read-only with approval", "Routine sandboxed reads proceed. Operations needing wider access ask for approval. Network access is disabled in the sandbox."),
+            PermissionMode::new("never", "Read-only without escalation", "Routine sandboxed reads proceed. Requests to step outside the read-only sandbox are denied."),
+        ]
+    }
+    fn fixed_permission_description(&self) -> Option<&'static str> {
+        if self.config.app_tools_only {
+            Some("The host restricts Codex to approved application tools.")
+        } else {
+            Some("Codex uses a read-only sandbox and asks before escalating.")
+        }
+    }
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
+        self.create_with_starting_permission(options, None, None)
+            .await
+    }
+    async fn create_with_starting_permission(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+    ) -> Result<SessionInfo> {
+        if effort.is_some()
+            || permission.is_some_and(|id| {
+                !self
+                    .initial_permission_modes()
+                    .iter()
+                    .any(|mode| mode.id == id)
+            })
+        {
+            return Err(AgentError::Unsupported(
+                "Codex starting configuration".into(),
+            ));
+        }
+        let never = permission == Some("never");
         let rpc = self.connection().await?;
         let mut params = json!({"cwd":options.cwd,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":"read-only"});
         if !self.config.mcp_servers.is_empty() {
@@ -334,6 +378,9 @@ impl AgentConnector for CodexConnector {
             params["config"] = app_only_config(&inherited["config"], &self.config);
             params["baseInstructions"] = json!("You are the Pixen pixel-art assistant. Only use the supplied Pixen MCP artwork tools. Answer questions directly; do not access external files, commands, websites or services.");
         }
+        if never {
+            params["approvalPolicy"] = json!("never");
+        }
         if let Some(model) = options.model {
             params["model"] = model.into();
         }
@@ -351,6 +398,9 @@ impl AgentConnector for CodexConnector {
         let id = result["thread"]["id"]
             .as_str()
             .ok_or_else(|| AgentError::msg("Codex omitted thread ID"))?;
+        if never {
+            self.no_escalation.lock().await.insert(id.to_owned());
+        }
         Ok(SessionInfo {
             id: id.into(),
             title: result["thread"]["name"].as_str().map(str::to_owned),
@@ -478,10 +528,12 @@ impl AgentConnector for CodexConnector {
         let outcome = async {
             let rpc = self.connection().await?;
             let mut events = rpc.subscribe();
+            let never =
+                self.config.app_tools_only || self.no_escalation.lock().await.contains(session);
             let mut params = json!({
                 "threadId": session,
                 "input": prompt.parts(Provider::Codex),
-                "approvalPolicy": if self.config.app_tools_only { "never" } else { "on-request" },
+                "approvalPolicy": if never { "never" } else { "on-request" },
                 "approvalsReviewer": "user",
                 "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
             });
@@ -567,6 +619,15 @@ impl AgentConnector for CodexConnector {
                         || method == "item/fileChange/requestApproval"
                         || permissions
                     {
+                        if never {
+                            let response = if permissions {
+                                json!({"permissions": {}, "scope": "turn"})
+                            } else {
+                                json!({"decision":"decline"})
+                            };
+                            rpc.respond(id.clone(), response).await?;
+                            continue;
+                        }
                         self.pending.lock().await.insert(
                             (session.into(), request_id.clone()),
                             Pending {
@@ -703,6 +764,10 @@ impl AgentConnector for CodexConnector {
                 .request("turn/interrupt", json!({"threadId":session,"turnId":turn}))
                 .await?;
         }
+        Ok(())
+    }
+    async fn close_session(&self, session: &str) -> Result<()> {
+        self.no_escalation.lock().await.remove(session);
         Ok(())
     }
     async fn dispose(&self) -> Result<()> {

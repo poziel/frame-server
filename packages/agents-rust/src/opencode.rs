@@ -434,7 +434,50 @@ impl AgentConnector for OpenCodeConnector {
             artifacts: true,
         }
     }
+    fn starting_permission_default(&self) -> Option<&'static str> {
+        (self.config.enable_session_permission_modes && !self.config.app_tools_only)
+            .then_some("configured")
+    }
+    fn initial_permission_modes(&self) -> Vec<PermissionMode> {
+        if self.starting_permission_default().is_none() {
+            return vec![];
+        }
+        vec![
+            PermissionMode::new("configured", "OpenCode policy", "OpenCode applies the configured tool rules. Frame asks when OpenCode requests a decision."),
+            PermissionMode::new("noTools", "Block tools", "OpenCode applies a session rule that denies tool operations."),
+        ]
+    }
+    fn fixed_permission_description(&self) -> Option<&'static str> {
+        Some("OpenCode applies the host's configured tool rules.")
+    }
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
+        self.create_with_starting_permission(options, None, None)
+            .await
+    }
+    async fn create_with_starting_permission(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+    ) -> Result<SessionInfo> {
+        if effort.is_some()
+            || permission.is_some_and(|id| {
+                !self
+                    .initial_permission_modes()
+                    .iter()
+                    .any(|mode| mode.id == id)
+            })
+        {
+            return Err(AgentError::Unsupported(
+                "OpenCode starting configuration".into(),
+            ));
+        }
+        let no_tools = permission == Some("noTools");
+        if no_tools && options.resume_id.is_some() {
+            return Err(AgentError::msg(
+                "OpenCode's Block tools policy requires a fresh session",
+            ));
+        }
         if let Value::Object(servers) = self.config.mcp_configuration(Provider::Opencode) {
             if !servers.is_empty() {
                 self.state
@@ -473,6 +516,8 @@ impl AgentConnector for OpenCodeConnector {
                     let mut permissions = vec![json!({"permission":"*","pattern":"*","action":"deny"})];
                     permissions.extend(self.config.mcp_servers.keys().map(|name| json!({"permission":format!("{name}_*"),"pattern":"*","action":"allow"})));
                     json!({"permission":permissions})
+                } else if no_tools {
+                    json!({"permission":[{"permission":"*","pattern":"*","action":"deny"}]})
                 } else { json!({}) })
         };
         let v: Value = req.send().await?.error_for_status()?.json().await?;
@@ -486,6 +531,12 @@ impl AgentConnector for OpenCodeConnector {
                     "OpenCode did not confirm app-only tool permissions; no prompt was sent",
                 ));
             }
+        }
+        if no_tools && v["permission"] != json!([{"permission":"*","pattern":"*","action":"deny"}])
+        {
+            return Err(AgentError::msg(
+                "OpenCode did not confirm the Block tools policy",
+            ));
         }
         let info = session_info(&v)?;
         self.state

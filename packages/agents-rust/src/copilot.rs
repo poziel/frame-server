@@ -10,7 +10,7 @@ use futures_util::FutureExt;
 use serde_json::json;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -34,6 +34,7 @@ struct Pending {
 struct Hub {
     turns: HashMap<String, Turn>,
     pending: HashMap<String, Pending>,
+    decline_approvals: HashSet<String>,
 }
 struct Handlers(Arc<Mutex<Hub>>);
 impl Handlers {
@@ -75,6 +76,10 @@ impl PermissionHandler for Handlers {
         request: sdk::RequestId,
         data: sdk::PermissionRequestData,
     ) -> PermissionResult {
+        let session = session.to_string();
+        if self.0.lock().await.decline_approvals.contains(&session) {
+            return PermissionResult::reject(None);
+        }
         let id = request.to_string();
         let raw = serde_json::to_value(&data).unwrap_or(Value::Null);
         let text = data
@@ -85,7 +90,7 @@ impl PermissionHandler for Handlers {
             .unwrap_or_else(|| "Permission required".into());
         match self
             .ask(
-                &session.to_string(),
+                &session,
                 &id,
                 None,
                 EventKind::Approval {
@@ -329,10 +334,52 @@ impl AgentConnector for CopilotConnector {
             artifacts: true,
         }
     }
+    fn starting_permission_default(&self) -> Option<&'static str> {
+        (self.config.enable_session_permission_modes && !self.config.app_tools_only)
+            .then_some("ask")
+    }
+    fn initial_permission_modes(&self) -> Vec<PermissionMode> {
+        if self.starting_permission_default().is_none() {
+            return vec![];
+        }
+        vec![
+            PermissionMode::new("ask", "Ask on approval requests", "Copilot runs tools already permitted by its host and SDK. Frame asks before approving any request Copilot sends."),
+            PermissionMode::new("declineRequests", "Decline approval requests", "Frame declines all Copilot approval requests. Existing host and SDK tool permissions still apply."),
+        ]
+    }
+    fn fixed_permission_description(&self) -> Option<&'static str> {
+        Some("Copilot uses its host and SDK tool policy. Approval requests are sent to Frame.")
+    }
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
+        self.create_with_starting_permission(options, None, None)
+            .await
+    }
+    async fn create_with_starting_permission(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+    ) -> Result<SessionInfo> {
         self.check()?;
+        if effort.is_some()
+            || permission.is_some_and(|id| {
+                !self
+                    .initial_permission_modes()
+                    .iter()
+                    .any(|mode| mode.id == id)
+            })
+        {
+            return Err(AgentError::Unsupported(
+                "Copilot starting configuration".into(),
+            ));
+        }
         if let Some(id) = &options.resume_id {
             if let Some(session) = self.sessions.lock().await.get(id) {
+                if permission.is_some() {
+                    return Err(AgentError::msg(
+                        "Close the active Copilot session before changing its starting policy",
+                    ));
+                }
                 return Ok(SessionInfo {
                     id: session.id().to_string(),
                     title: None,
@@ -394,6 +441,13 @@ impl AgentConnector for CopilotConnector {
             title: None,
             cwd: Some(options.cwd),
         };
+        if permission == Some("declineRequests") {
+            self.hub
+                .lock()
+                .await
+                .decline_approvals
+                .insert(info.id.clone());
+        }
         self.sessions
             .lock()
             .await
@@ -635,6 +689,7 @@ impl AgentConnector for CopilotConnector {
         session.abort().await.map_err(sdk_error)
     }
     async fn close_session(&self, session: &str) -> Result<()> {
+        self.hub.lock().await.decline_approvals.remove(session);
         let session = self.sessions.lock().await.remove(session);
         if let Some(session) = session {
             session.disconnect().await.map_err(sdk_error)?;

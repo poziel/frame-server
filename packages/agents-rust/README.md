@@ -197,6 +197,26 @@ An enabled `session/create` response includes `permissions` with `activeMode` an
 `mode` while the session is idle. The response reports `activeMode` after the
 provider accepts the change. Tool approvals still belong to individual turns.
 
+### Starting permission policies
+
+Set \`enableSessionPermissionModes\` on a trusted connector to offer starting
+policies for Codex, Copilot, Gemini-compatible ACP, or OpenCode. Use the
+\`agentConfiguration\` permission allowlist to narrow choices. The runtime applies
+the selected mode before letting a session send prompts. Starting modes
+return \`permissions.change: "newSession"\` and reject live changes.
+
+| Connector | Starting choices |
+| --- | --- |
+| Codex | Read-only with approval, or read-only without escalation. Routine sandboxed reads need no additional grants. Frame uses the read-only sandbox on each turn. |
+| Copilot | Ask on approval requests, or decline all SDK permission requests. The SDK and host still control operations that do not generate a request. |
+| Gemini-compatible ACP | Ask on approval requests, or decline all ACP permission requests. The client's choice retains the configured agent policy for operations that do not generate a request. |
+| OpenCode | Use configured rules, or block tools with a native session deny rule. The server must confirm the rule before Frame accepts the session. |
+
+Claude's existing live permission controls keep their idle behavior. The
+new starting choices do not enable unprompted approvals or replace an
+application's existing tool allowlist. Working-directory restrictions are
+session placement checks, rather than a subprocess filesystem sandbox.
+
 ### AI configuration catalog
 
 Set the optional host-owned `agentConfiguration` map to enable
