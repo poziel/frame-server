@@ -1,7 +1,7 @@
 use crate::{rpc::RpcClient, types::*};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -17,6 +17,7 @@ pub struct ClaudeConnector {
     config: ConnectorConfig,
     rpc: OnceCell<Arc<RpcClient>>,
     permissions: Mutex<HashMap<String, Arc<Mutex<PermissionState>>>>,
+    forkable: Mutex<HashSet<String>>,
     disposed: AtomicBool,
 }
 impl ClaudeConnector {
@@ -25,6 +26,7 @@ impl ClaudeConnector {
             config,
             rpc: OnceCell::new(),
             permissions: Mutex::new(HashMap::new()),
+            forkable: Mutex::new(HashSet::new()),
             disposed: AtomicBool::new(false),
         }
     }
@@ -77,6 +79,37 @@ impl AgentConnector for ClaudeConnector {
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo> {
         self.create_configured_session(options, None).await
     }
+    async fn configuration_models_in_workspace(
+        &self,
+        cwd: &str,
+    ) -> Result<Vec<ConfigurationModel>> {
+        let raw = self
+            .connection()
+            .await?
+            .request("models/discover", json!({"cwd":cwd}))
+            .await?;
+        Ok(raw
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| {
+                let id = model["value"].as_str()?;
+                Some(ConfigurationModel {
+                    id: id.into(),
+                    label: model["displayName"].as_str().unwrap_or(id).into(),
+                    efforts: model["supportedEffortLevels"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|choice| choice.as_str().map(str::to_owned))
+                        .collect(),
+                    speeds: Vec::new(),
+                    effort_required: false,
+                    default_effort: None,
+                })
+            })
+            .collect())
+    }
     fn can_configure_session_effort(&self) -> bool {
         true
     }
@@ -85,9 +118,40 @@ impl AgentConnector for ClaudeConnector {
         options: SessionOptions,
         effort: Option<&str>,
     ) -> Result<SessionInfo> {
+        self.create_with_history_mode(options, effort, None, false, None)
+            .await
+    }
+    fn supports_ephemeral_sessions(&self) -> bool {
+        true
+    }
+    fn supports_turn_forks(&self) -> bool {
+        true
+    }
+    async fn can_fork_session(&self, id: &str) -> bool {
+        self.forkable.lock().await.contains(id)
+    }
+    async fn create_with_history_mode(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+        ephemeral: bool,
+        fork: Option<(&str, &str)>,
+    ) -> Result<SessionInfo> {
+        if permission.is_some() {
+            return Err(AgentError::Unsupported(
+                "Claude session history mode".into(),
+            ));
+        }
         let mut params = serde_json::to_value(options)?;
+        if ephemeral {
+            params["ephemeral"] = json!(true);
+        }
         if let Some(effort) = effort {
             params["effort"] = json!(effort);
+        }
+        if let Some((session, through)) = fork {
+            params["fork"] = json!({"sessionId":session,"throughTurnId":through});
         }
         params["appToolsOnly"] = json!(self.config.app_tools_only);
         if self.config.enable_session_permission_modes && !self.config.app_tools_only {
@@ -102,6 +166,19 @@ impl AgentConnector for ClaudeConnector {
             .request("session/create", params)
             .await?;
         let info: SessionInfo = serde_json::from_value(value.clone())?;
+        if ephemeral && value["ephemeral"] != true {
+            let _ = self.close_session(&info.id).await;
+            return Err(AgentError::msg(
+                "Claude did not confirm an ephemeral session",
+            ));
+        }
+        if fork.is_some() && value["forkConfirmed"] != true {
+            let _ = self.close_session(&info.id).await;
+            return Err(AgentError::msg("Claude did not confirm the fork boundary"));
+        }
+        if !ephemeral && value["canFork"] == true {
+            self.forkable.lock().await.insert(info.id.clone());
+        }
         if let (true, false, Ok(permissions)) = (
             self.config.enable_session_permission_modes,
             self.config.app_tools_only,
@@ -250,6 +327,7 @@ impl AgentConnector for ClaudeConnector {
     }
     async fn close_session(&self, session: &str) -> Result<()> {
         self.permissions.lock().await.remove(session);
+        self.forkable.lock().await.remove(session);
         if let Some(rpc) = self.rpc.get() {
             rpc.request("session/close", json!({"sessionId":session}))
                 .await?;

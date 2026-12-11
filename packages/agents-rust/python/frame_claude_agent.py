@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import importlib
 import json
 import sys
@@ -33,6 +34,7 @@ class Session:
     pending: dict = field(default_factory=dict)
     allowed_mcp: tuple = ()
     app_tools_only: bool = False
+    forkable: bool = False
     switch_modes: bool = False
     permission_mode: str = "default"
     command_active: bool = False
@@ -41,6 +43,29 @@ class Session:
     closed: bool = False
     worker: object = None
     queue: object = None
+
+
+def transcript_boundary(messages):
+    # Forks remap transcript UUIDs, so identify the same prefix by its content.
+    text = json.dumps([(item.type, item.message) for item in messages],
+                      sort_keys=True, separators=(",", ":"))
+    return f"{len(messages)}:{hashlib.sha256(text.encode()).hexdigest()}"
+
+
+def fork_through(sdk, source, boundary):
+    count_text, _, _ = boundary.partition(":")
+    if not count_text.isascii() or not count_text.isdecimal() or len(count_text) > 9:
+        raise ValueError("Invalid Claude fork boundary")
+    count = int(count_text)
+    messages = sdk.get_session_messages(source.id, directory=source.cwd)
+    prefix = messages[:count]
+    if not prefix or prefix[-1].type != "assistant" or transcript_boundary(prefix) != boundary:
+        raise ValueError("Claude conversation changed since this reply")
+    branch = sdk.fork_session(source.id, directory=source.cwd, up_to_message_id=prefix[-1].uuid)
+    cloned = sdk.get_session_messages(branch.session_id, directory=source.cwd)
+    if transcript_boundary(cloned) != boundary:
+        raise ValueError("Claude did not confirm the copied conversation prefix")
+    return branch.session_id
 
 
 class Bridge:
@@ -148,10 +173,22 @@ class Bridge:
 
     async def create(self, options):
         sdk = self.load_sdk()
-        sid = options.get("resumeId") or str(uuid.uuid4())
+        resume = options.get("resumeId")
+        fork = options.get("fork")
+        ephemeral = bool(options.get("ephemeral"))
+        if fork:
+            source = self.sessions.get(fork["sessionId"])
+            if (ephemeral or resume or not source or not source.forkable or source.closed
+                    or source.task is not None or source.cwd != options["cwd"]):
+                raise ValueError("Claude fork source is unavailable")
+            resume = await asyncio.to_thread(fork_through, sdk, source, fork["throughTurnId"])
+        sid = resume or str(uuid.uuid4())
         if sid in self.sessions and not self.sessions[sid].closed:
             raise ValueError("Session already open")
         s = Session(sid, options["cwd"])
+        s.forkable = (not ephemeral and callable(getattr(sdk, "fork_session", None))
+                      and callable(getattr(sdk, "get_session_messages", None))
+                      and "uuid" in getattr(getattr(sdk, "AssistantMessage", None), "__dataclass_fields__", {}))
         kwargs = {"cwd": s.cwd, "include_partial_messages": True,
                   "permission_mode": "default", "can_use_tool":
                   lambda tool, inputs, context: self.permission(s, tool, inputs, context)}
@@ -165,10 +202,17 @@ class Bridge:
         if options.get("mcpServers"):
             kwargs["mcp_servers"] = options["mcpServers"]
         for source, target in (("model", "model"), ("systemPrompt", "system_prompt"),
-                               ("resumeId", "resume"), ("effort", "effort")):
+                               ("effort", "effort")):
             if options.get(source) is not None:
                 kwargs[target] = options[source]
-        if not options.get("resumeId"):
+        if ephemeral:
+            if resume:
+                raise ValueError("Ephemeral sessions cannot be resumed")
+            kwargs.setdefault("extra_args", {})["no-session-persistence"] = None
+            kwargs["env"] = {"CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1"}
+        if resume:
+            kwargs["resume"] = resume
+        else:
             kwargs["session_id"] = sid
         s.client = sdk.ClaudeSDKClient(options=sdk.ClaudeAgentOptions(**kwargs))
         s.switch_modes = (bool(options.get("enablePermissionModes")) and not s.app_tools_only
@@ -186,7 +230,8 @@ class Bridge:
             if self.sessions.get(sid) is s:
                 del self.sessions[sid]
             raise
-        result = {"id": sid, "cwd": s.cwd, "title": None}
+        result = {"id": sid, "cwd": s.cwd, "title": None, "ephemeral": ephemeral,
+                  "canFork": s.forkable, "forkConfirmed": bool(fork)}
         if s.switch_modes:
             result["permissions"] = self.permission_modes(s)
         return result
@@ -258,6 +303,7 @@ class Bridge:
         s.task = asyncio.current_task()
         s.turn, s.completed, s.cancelled = turn, False, False
         message_id = str(uuid.uuid4())
+        last_assistant_uuid = None
         streamed = set()
         blocks = {}
         try:
@@ -294,6 +340,8 @@ class Bridge:
                     if kind == "content_block_stop" and blocks.get(index) == "thinking":
                         self.event(s, "thinking", id=bid, text="", delta=True, finished=True)
                 elif type(msg).__name__ in ("AssistantMessage", "UserMessage"):
+                    if type(msg).__name__ == "AssistantMessage" and not parent:
+                        last_assistant_uuid = payload.get("uuid")
                     mid = payload.get("message_id") or message_id
                     # Preserve block classes: dataclasses.asdict() erases SDK
                     # TextBlock/ToolUseBlock discriminants (they have no type).
@@ -314,6 +362,11 @@ class Bridge:
                             self.event(s, "activity", id=b["tool_use_id"], label="Tool result", text="", output=json.dumps(b.get("content")), status="failed" if b.get("is_error") else "completed")
                 elif type(msg).__name__ == "ResultMessage":
                     self.event(s, "metadata", name="result", data=payload)
+                    if s.forkable and last_assistant_uuid and not payload.get("is_error"):
+                        with contextlib.suppress(ValueError, OSError):
+                            messages = await asyncio.to_thread(self.sdk.get_session_messages, s.id, directory=s.cwd)
+                            if messages and messages[-1].uuid == last_assistant_uuid:
+                                self.event(s, "metadata", name="providerTurnId", data=transcript_boundary(messages))
                     self.complete(s, "failed" if payload.get("is_error") else "completed",
                                   payload.get("result") if payload.get("is_error") else None)
                 elif type(msg).__name__ == "SystemMessage":
@@ -386,6 +439,13 @@ class Bridge:
                     "approvals": True, "questions": True, "tools": True, "artifacts": False}
         if method == "session/create":
             return await self.create(p)
+        if method == "models/discover":
+            info = await self.create({"cwd": p["cwd"], "ephemeral": True, "appToolsOnly": True})
+            session = self.sessions[info["id"]]
+            try:
+                return session.models
+            finally:
+                await self.close_session(session)
         if method == "session/list":
             sdk = self.load_sdk()
             if not hasattr(sdk, "list_sessions"):
@@ -457,4 +517,7 @@ async def main():
 
 
 if __name__ == "__main__":
+    # JSONL is UTF-8 even when Windows uses a legacy code page for redirected pipes.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     asyncio.run(main())

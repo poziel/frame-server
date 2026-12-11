@@ -19,6 +19,7 @@ struct Fake {
     release: Notify,
     cleaned: AtomicUsize,
     disposed: AtomicUsize,
+    history_actions: std::sync::Mutex<Vec<HistoryAction>>,
     permission_updates: std::sync::Mutex<HashMap<String, String>>,
     configured_turn: std::sync::Mutex<Option<TurnConfiguration>>,
     reject_mode: AtomicBool,
@@ -171,6 +172,10 @@ impl AgentConnector for Fake {
     async fn cancel(&self, _: &str) -> Result<()> {
         self.cancelled.fetch_add(1, Ordering::SeqCst);
         self.release.notify_one();
+        Ok(())
+    }
+    async fn mutate_history(&self, _: &str, action: HistoryAction) -> Result<()> {
+        self.history_actions.lock().unwrap().push(action);
         Ok(())
     }
     async fn close_session(&self, _: &str) -> Result<()> {
@@ -383,6 +388,78 @@ async fn ownership_persists_and_foreign_history_needs_explicit_host_permission()
         .create_session(Provider::Codex, "pixloom", owned)
         .await
         .is_ok());
+}
+
+#[tokio::test]
+async fn desktop_history_mutations_require_opt_in_and_an_owned_closed_session() {
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = RuntimeConfig {
+        history_path: Some(dir.path().join("history.json")),
+        ..Default::default()
+    };
+    let fake = Arc::new(Fake::default());
+    let runtime = AgentRuntime::with_connectors(config.clone(), connectors(fake.clone()))
+        .await
+        .unwrap();
+    let session = runtime
+        .create_session(Provider::Codex, "frame", options(dir.path()))
+        .await
+        .unwrap();
+    runtime.close_session(&session.session_id).await.unwrap();
+    let (sink, _) = mpsc::unbounded_channel();
+    let request = json!({"applicationId":"frame","provider":"codex","providerSessionId":session.provider_session_id});
+    assert!(runtime
+        .handle("session/archive", request.clone(), sink.clone())
+        .await
+        .is_err());
+    runtime.dispose().await.unwrap();
+
+    config.allow_desktop_history_sync = true;
+    let runtime = AgentRuntime::with_connectors(config, connectors(fake.clone()))
+        .await
+        .unwrap();
+    let mut foreign = request.clone();
+    foreign["applicationId"] = json!("other");
+    assert!(runtime
+        .handle("session/delete", foreign, sink.clone())
+        .await
+        .is_err());
+    let mut resume = options(dir.path());
+    resume.resume_id = Some(session.provider_session_id);
+    let live = runtime
+        .create_session(Provider::Codex, "frame", resume)
+        .await
+        .unwrap();
+    assert!(runtime
+        .handle("session/archive", request.clone(), sink.clone())
+        .await
+        .is_err());
+    runtime.close_session(&live.session_id).await.unwrap();
+    for method in ["session/archive", "session/unarchive", "session/delete"] {
+        runtime
+            .handle(method, request.clone(), sink.clone())
+            .await
+            .unwrap();
+    }
+    assert!(runtime
+        .handle("session/delete", request, sink)
+        .await
+        .is_err());
+    assert_eq!(
+        fake.history_actions.lock().unwrap().as_slice(),
+        &[
+            HistoryAction::Archive,
+            HistoryAction::Unarchive,
+            HistoryAction::Delete
+        ]
+    );
+    assert!(runtime
+        .list_sessions(Provider::Codex, "frame", false)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

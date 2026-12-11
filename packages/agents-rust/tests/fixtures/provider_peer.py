@@ -39,7 +39,8 @@ for line in sys.stdin:
     if method == "initialize":
         assert not initialized
         if provider == "codex":
-            assert p == {"clientInfo": {"name": "frame_agents", "title": "Frame agents", "version": "0.1.0"}}
+            assert p == {"clientInfo": {"name": "frame_agents", "title": "Frame agents", "version": "0.1.0"},
+                         "capabilities": {"experimentalApi": True}}
         else:
             assert p == {}
         initialized = True

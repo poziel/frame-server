@@ -252,6 +252,23 @@ effort through Copilot’s session effort API.
 The response includes provider IDs, models and their efforts, permission
 choices, and the supported timing of model and effort changes. The same
 policy governs session creation, live permission changes, and turn overrides.
+Hosts can pass an authorized working directory as `catalogWorkspace` on
+`configuration/list` to discover model choices that require a provider
+connection before the first chat. Explicit host model allowlists take
+precedence. Discovery sends no prompts and registers no Frame conversation.
+
+Providers advertise `ephemeralSessions` in `configuration/list`. Send
+`ephemeral: true` on `session/create` to require native local transcript
+suppression and omit the session from Frame Server's ownership registry. Codex
+and Claude Code implement this mode. A successful response explicitly confirms
+`ephemeral: true`. Temporary sessions cannot be resumed or forked.
+
+A session that returns `canFork: true` emits `providerTurnId` metadata for
+completed turns when it has a verified native boundary. Create a new session
+with `fork: {sessionId, throughTurnId}` to copy an idle, owned session through
+that boundary. The source remains intact. Codex and compatible Claude Agent SDK
+versions implement this operation.
+
 Use optional `permissionMode` on `session/create` for the requested initial
 mode. Permission modes still require the applicable connector opt-in and are
 confirmed by the provider. The app can use `model` and `effort` on

@@ -304,7 +304,21 @@ pub fn validate_answers(questions: &[Question], answers: &[Answer]) -> Result<()
 pub trait AgentConnector: Send + Sync {
     fn provider(&self) -> Provider;
     fn capabilities(&self) -> Capabilities;
+    /// Applies an explicitly authorized mutation to a stored native session.
+    async fn mutate_history(&self, _session: &str, _action: HistoryAction) -> Result<()> {
+        Err(AgentError::Unsupported(
+            "native session history mutation".into(),
+        ))
+    }
     async fn create_session(&self, options: SessionOptions) -> Result<SessionInfo>;
+    /// Reports the configured startup model when this connector can confirm it.
+    async fn default_model(&self, _cwd: &str) -> Option<String> {
+        None
+    }
+    /// Reports the model returned by the provider for an opened session.
+    async fn resolved_model(&self, _session: &str) -> Option<String> {
+        None
+    }
     /// Whether this adapter can set effort when creating a native session.
     fn can_configure_session_effort(&self) -> bool {
         false
@@ -336,6 +350,37 @@ pub trait AgentConnector: Send + Sync {
         }
         self.create_configured_session(options, effort).await
     }
+    /// Whether the adapter can open a session without writing a transcript.
+    fn supports_ephemeral_sessions(&self) -> bool {
+        false
+    }
+
+    /// Whether the adapter can fork through a completed provider turn.
+    fn supports_turn_forks(&self) -> bool {
+        false
+    }
+
+    /// Checks whether the selected native session supports confirmed turn boundaries.
+    async fn can_fork_session(&self, _id: &str) -> bool {
+        self.supports_turn_forks()
+    }
+
+    /// Starts a temporary session or forks through a turn of an authorized source.
+    async fn create_with_history_mode(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+        ephemeral: bool,
+        fork: Option<(&str, &str)>,
+    ) -> Result<SessionInfo> {
+        if ephemeral || fork.is_some() {
+            return Err(AgentError::Unsupported("session history mode".into()));
+        }
+        self.create_with_starting_permission(options, effort, permission)
+            .await
+    }
+
     /// Brief description when the host has not enabled selectable policies.
     fn fixed_permission_description(&self) -> Option<&'static str> {
         None
@@ -383,6 +428,13 @@ pub trait AgentConnector: Send + Sync {
     /// Catalog that can be obtained without creating a provider session.
     async fn configuration_models(&self) -> Result<Vec<ConfigurationModel>> {
         Ok(Vec::new())
+    }
+    /// Discovers the workspace catalog on explicit request without registering a conversation.
+    async fn configuration_models_in_workspace(
+        &self,
+        _cwd: &str,
+    ) -> Result<Vec<ConfigurationModel>> {
+        self.configuration_models().await
     }
     async fn respond(
         &self,
@@ -509,4 +561,12 @@ mod app_policy_tests {
         );
         assert!(ConnectorConfig::default().app_mcp_tool_filter().is_empty());
     }
+}
+
+/// Supported mutations for sessions already owned by the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAction {
+    Archive,
+    Unarchive,
+    Delete,
 }

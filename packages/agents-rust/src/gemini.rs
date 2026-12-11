@@ -296,6 +296,32 @@ impl AgentConnector for GeminiConnector {
         self.models.lock().await.insert(info.id.clone(), models);
         Ok(info)
     }
+    async fn configuration_models_in_workspace(
+        &self,
+        cwd: &str,
+    ) -> Result<Vec<ConfigurationModel>> {
+        let session = self
+            .create_session(SessionOptions {
+                cwd: cwd.into(),
+                model: None,
+                system_prompt: None,
+                resume_id: None,
+            })
+            .await?;
+        let models = self.list_models(&session.id).await;
+        self.close_session(&session.id).await?;
+        Ok(models?
+            .into_iter()
+            .map(|model| ConfigurationModel {
+                id: model.id,
+                label: model.label,
+                efforts: Vec::new(),
+                speeds: Vec::new(),
+                effort_required: false,
+                default_effort: None,
+            })
+            .collect())
+    }
     async fn list_models(&self, session: &str) -> Result<Vec<AgentModel>> {
         self.models
             .lock()

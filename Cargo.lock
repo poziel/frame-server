@@ -909,6 +909,7 @@ name = "frame-agent-connectors"
 version = "0.1.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "copilot-sdk",
  "futures-util",
  "reqwest 0.12.28",

@@ -20,7 +20,18 @@ for line in sys.stdin:
     elif method=="initialized":
         pass
     elif method=="thread/start":
-        out({"id":request["id"],"result":{"thread":{"id":"s"}}})
+        ephemeral = request["params"].get("ephemeral", False)
+        accepted = ephemeral and scenario != "ignore-ephemeral"
+        thread = {"id": "temporary" if ephemeral else "s", "ephemeral": accepted}
+        out({"id": request["id"], "result": {"thread": thread}})
+    elif method == "thread/fork":
+        assert request["params"]["threadId"] == "s"
+        assert request["params"]["lastTurnId"] == "turn-1"
+        assert request["params"]["sandbox"] == "read-only"
+        turn_id = "wrong-turn" if scenario == "wrong-fork" else "turn-1"
+        out({"id": request["id"], "result": {"thread": {"id": "forked", "turns": [{"id": turn_id}]}}})
+    elif method == "thread/unsubscribe":
+        out({"id": request["id"], "result": {}})
     elif method=="turn/start":
         count+=1
         if scenario=="early" and count==1:

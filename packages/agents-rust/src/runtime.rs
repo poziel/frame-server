@@ -2,6 +2,7 @@ use crate::{
     claude::ClaudeConnector, codex::CodexConnector, gemini::GeminiConnector,
     opencode::OpenCodeConnector, types::*,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -24,6 +25,9 @@ pub struct RuntimeConfig {
     pub history_path: Option<PathBuf>,
     #[serde(default)]
     pub allow_all_history: bool,
+    /// Allows a trusted host to mirror archive, restore and delete into Codex's history.
+    #[serde(default)]
+    pub allow_desktop_history_sync: bool,
     #[serde(default)]
     pub allowed_roots: Vec<PathBuf>,
     /// When configured, only listed providers are enabled for this host.
@@ -45,13 +49,26 @@ pub struct SessionHandle {
     pub provider_session_id: String,
     pub provider: Provider,
     pub capabilities: Capabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
 }
 struct Active {
     turn: String,
     cancel: watch::Sender<bool>,
 }
+#[derive(Default)]
+struct SessionConfiguration<'a> {
+    permission: Option<&'a str>,
+    effort: Option<&'a str>,
+    ephemeral: bool,
+    fork: Option<(&'a str, &'a str)>,
+}
+
 struct Live {
     handle: SessionHandle,
+    application_id: String,
+    cwd: PathBuf,
+    ephemeral: bool,
     active: Mutex<Option<Active>>,
     closing: AtomicBool,
     model: Option<String>,
@@ -213,7 +230,7 @@ impl AgentRuntime {
         }
         Ok(())
     }
-    async fn configuration(&self, application_id: &str) -> Result<Value> {
+    async fn configuration(&self, application_id: &str, workspace: Option<&str>) -> Result<Value> {
         self.check()?;
         self.application(application_id)?;
         let Some(configured) = &self.config.agent_configuration else {
@@ -221,12 +238,25 @@ impl AgentRuntime {
                 "agent configuration catalog".into(),
             ));
         };
+        let workspace = match workspace {
+            Some(cwd) => {
+                self.validate_workspace(cwd).await?;
+                Some(cwd)
+            }
+            None => None,
+        };
         let mut providers = Vec::new();
         for (provider, policy) in configured {
             let connector = self.connector(*provider)?;
             let mut models = match &policy.models {
                 Some(models) => models.clone(),
-                None => connector.configuration_models().await.unwrap_or_default(),
+                None => match workspace {
+                    Some(cwd) => connector
+                        .configuration_models_in_workspace(cwd)
+                        .await
+                        .unwrap_or_default(),
+                    None => connector.configuration_models().await.unwrap_or_default(),
+                },
             };
             let can_configure_speed = connector.can_configure_speed();
             let discovered_speeds = if can_configure_speed
@@ -271,7 +301,13 @@ impl AgentRuntime {
             }
             let mut permissions = connector.initial_permission_modes();
             permissions.retain(|mode| self.validate_permission(*provider, &mode.id).is_ok());
+            let default_model = match workspace {
+                Some(cwd) if policy.models.is_none() => connector.default_model(cwd).await,
+                _ => None,
+            };
             providers.push(json!({"id":provider,"models":models,"modelRequired":policy.models.is_some(),
+                "defaultModel":default_model,"fileUploads":true,
+                "ephemeralSessions":connector.supports_ephemeral_sessions(),
                 "modelChange":if next_turn {"nextTurn"} else {"newSession"},
                 "effortChange":if next_turn {"nextTurn"} else if session_effort {"newSession"} else {"none"},
                 "permissions":permissions,
@@ -294,19 +330,37 @@ impl AgentRuntime {
         application_id: &str,
         options: SessionOptions,
     ) -> Result<SessionHandle> {
-        self.create_session_with_configuration(provider, application_id, options, None, None)
-            .await
+        self.create_session_with_configuration(
+            provider,
+            application_id,
+            options,
+            SessionConfiguration::default(),
+        )
+        .await
     }
     async fn create_session_with_configuration(
         &self,
         provider: Provider,
         application_id: &str,
         options: SessionOptions,
-        permission: Option<&str>,
-        effort: Option<&str>,
+        configuration: SessionConfiguration<'_>,
     ) -> Result<SessionHandle> {
+        let SessionConfiguration {
+            permission,
+            effort,
+            ephemeral,
+            fork,
+        } = configuration;
         let app = self.application(application_id)?;
         let connector = self.connector(provider)?;
+        if (ephemeral
+            && (!connector.supports_ephemeral_sessions()
+                || options.resume_id.is_some()
+                || fork.is_some()))
+            || (fork.is_some() && (!connector.supports_turn_forks() || options.resume_id.is_some()))
+        {
+            return Err(AgentError::Unsupported("session history mode".into()));
+        }
         self.validate_model(provider, options.model.as_deref())?;
         self.validate_effort(
             provider,
@@ -324,26 +378,7 @@ impl AgentRuntime {
                 return Err(AgentError::Unsupported("initial permission mode".into()));
             }
         }
-        let cwd = tokio::fs::canonicalize(&options.cwd).await?;
-        if !cwd.is_dir() {
-            return Err(AgentError::msg(
-                "Session working directory must be a directory",
-            ));
-        }
-        if !self.config.allowed_roots.is_empty() {
-            let mut allowed = false;
-            for root in &self.config.allowed_roots {
-                if cwd.starts_with(tokio::fs::canonicalize(root).await?) {
-                    allowed = true;
-                    break;
-                }
-            }
-            if !allowed {
-                return Err(AgentError::msg(
-                    "Working directory is outside the host's allowed roots",
-                ));
-            }
-        }
+        let cwd = self.validate_workspace(&options.cwd).await?;
         if let Some(id) = &options.resume_id {
             let owned = self.history.lock().await.iter().any(|s| {
                 s.provider == provider && s.provider_session_id == *id && s.application_id == app
@@ -358,6 +393,9 @@ impl AgentRuntime {
                 .values()
                 .find(|s| s.handle.provider == provider && s.handle.provider_session_id == *id)
             {
+                if live.ephemeral {
+                    return Err(AgentError::msg("Ephemeral sessions cannot be resumed"));
+                }
                 if self.config.agent_configuration.is_some()
                     || permission.is_some()
                     || effort.is_some()
@@ -369,6 +407,35 @@ impl AgentRuntime {
                 return Ok(live.handle.clone());
             }
         }
+        let source = if let Some((id, _)) = fork {
+            let source = self.session(id).await?;
+            if source.handle.provider != provider
+                || source.application_id != app
+                || source.cwd != cwd
+                || source.ephemeral
+                || !connector
+                    .can_fork_session(&source.handle.provider_session_id)
+                    .await
+            {
+                return Err(AgentError::msg(
+                    "Fork source is not available to this application",
+                ));
+            }
+            Some(source)
+        } else {
+            None
+        };
+        let _source_guard = if let Some(source) = &source {
+            let active = source.active.lock().await;
+            if active.is_some() || source.closing.load(Ordering::Acquire) {
+                return Err(AgentError::msg(
+                    "Wait for the source conversation to finish",
+                ));
+            }
+            Some(active)
+        } else {
+            None
+        };
         let model = options.model.clone();
         let starting_permission = if let Some(default) = connector.starting_permission_default() {
             let requested = permission.or_else(|| {
@@ -393,7 +460,16 @@ impl AgentRuntime {
             None
         };
         let info = connector
-            .create_with_starting_permission(options, effort, starting_permission.as_deref())
+            .create_with_history_mode(
+                options,
+                effort,
+                starting_permission.as_deref(),
+                ephemeral,
+                source
+                    .as_ref()
+                    .zip(fork)
+                    .map(|(source, (_, turn))| (source.handle.provider_session_id.as_str(), turn)),
+            )
             .await?;
         let confirmed = async {
             if starting_permission.is_some() {
@@ -435,8 +511,9 @@ impl AgentRuntime {
             provider_session_id: info.id.clone(),
             provider,
             capabilities: connector.capabilities(),
+            resolved_model: connector.resolved_model(&info.id).await,
         };
-        {
+        if !ephemeral {
             let mut history = self.history.lock().await;
             if !history.iter().any(|s| {
                 s.provider == provider
@@ -446,7 +523,7 @@ impl AgentRuntime {
                 history.push(OwnedSession {
                     provider,
                     provider_session_id: info.id,
-                    application_id: app,
+                    application_id: app.clone(),
                     title: info.title,
                     cwd: info.cwd,
                 });
@@ -457,6 +534,9 @@ impl AgentRuntime {
             handle.session_id.clone(),
             Arc::new(Live {
                 handle: handle.clone(),
+                application_id: app,
+                cwd,
+                ephemeral,
                 active: Mutex::new(None),
                 closing: AtomicBool::new(false),
                 model,
@@ -464,6 +544,29 @@ impl AgentRuntime {
             }),
         );
         Ok(handle)
+    }
+    async fn validate_workspace(&self, path: &str) -> Result<PathBuf> {
+        let cwd = tokio::fs::canonicalize(path).await?;
+        if !cwd.is_dir() {
+            return Err(AgentError::msg(
+                "Session working directory must be a directory",
+            ));
+        }
+        if !self.config.allowed_roots.is_empty() {
+            let mut allowed = false;
+            for root in &self.config.allowed_roots {
+                if cwd.starts_with(tokio::fs::canonicalize(root).await?) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if !allowed {
+                return Err(AgentError::msg(
+                    "Working directory is outside the host's allowed roots",
+                ));
+            }
+        }
+        Ok(cwd)
     }
     async fn persist(&self, history: &[OwnedSession]) -> Result<()> {
         if let Some(path) = &self.config.history_path {
@@ -516,6 +619,47 @@ impl AgentRuntime {
                 cwd: s.cwd,
             })
             .collect())
+    }
+    async fn mutate_owned_history(
+        &self,
+        application_id: &str,
+        provider: Provider,
+        id: &str,
+        action: HistoryAction,
+    ) -> Result<()> {
+        self.check()?;
+        if !self.config.allow_desktop_history_sync || provider != Provider::Codex {
+            return Err(AgentError::Unsupported("desktop history sync".into()));
+        }
+        let application = self.application(application_id)?;
+        self.provider_policy(provider)?;
+        let connector = self.connector(provider)?;
+        let mut history = self.history.lock().await;
+        let index = history
+            .iter()
+            .position(|entry| {
+                entry.application_id == application
+                    && entry.provider == provider
+                    && entry.provider_session_id == id
+            })
+            .ok_or_else(|| AgentError::msg("Session does not belong to this application"))?;
+        if self
+            .live
+            .lock()
+            .await
+            .values()
+            .any(|live| live.handle.provider == provider && live.handle.provider_session_id == id)
+        {
+            return Err(AgentError::msg(
+                "Close the live session before changing its stored history",
+            ));
+        }
+        connector.mutate_history(id, action).await?;
+        if action == HistoryAction::Delete {
+            history.remove(index);
+            self.persist(&history).await?;
+        }
+        Ok(())
     }
     async fn session(&self, id: &str) -> Result<Arc<Live>> {
         self.check()?;
@@ -835,20 +979,48 @@ impl AgentRuntime {
         }
         match method {
             "initialize" | "connector/capabilities" => Ok(self.capabilities()),
-            "configuration/list" => self.configuration(field(&params, "applicationId")?).await,
+            "configuration/list" => {
+                self.configuration(
+                    field(&params, "applicationId")?,
+                    params["catalogWorkspace"].as_str(),
+                )
+                .await
+            }
             "session/create" => {
                 let provider: Provider = serde_json::from_value(params["provider"].clone())?;
                 let options: SessionOptions = serde_json::from_value(params.clone())?;
+                let fork = params
+                    .get("fork")
+                    .map(|fork| {
+                        Ok::<_, AgentError>((
+                            field(fork, "sessionId")?,
+                            field(fork, "throughTurnId")?,
+                        ))
+                    })
+                    .transpose()?;
+                let ephemeral = params["ephemeral"] == true;
                 let handle = self
                     .create_session_with_configuration(
                         provider,
                         field(&params, "applicationId")?,
                         options,
-                        params["permissionMode"].as_str(),
-                        params["effort"].as_str(),
+                        SessionConfiguration {
+                            permission: params["permissionMode"].as_str(),
+                            effort: params["effort"].as_str(),
+                            ephemeral,
+                            fork,
+                        },
                     )
                     .await?;
                 let mut result = serde_json::to_value(&handle)?;
+                result["ephemeral"] = json!(ephemeral);
+                result["canFork"] = json!(
+                    !ephemeral
+                        && self
+                            .connector(provider)?
+                            .can_fork_session(&handle.provider_session_id)
+                            .await
+                );
                 if let Some(permissions) = self.permission_modes(&handle.session_id).await? {
                     result["permissions"] = serde_json::to_value(permissions)?;
                     if self
@@ -901,14 +1073,33 @@ impl AgentRuntime {
                 )?)
             }
             "turn/send" => {
-                let prompt: Prompt = serde_json::from_value(params.clone())?;
+                let mut prompt: Prompt = serde_json::from_value(params.clone())?;
                 let configuration = serde_json::from_value(params.clone())?;
+                let uploads = file_uploads(&params)?;
+                if !uploads.is_empty() && prompt.text.trim().is_empty() {
+                    prompt.text = "See the attached file(s).".into();
+                }
+                let directory = if uploads.is_empty() {
+                    None
+                } else {
+                    Some(
+                        tempfile::Builder::new()
+                            .prefix("frame-attachments-")
+                            .tempdir()?,
+                    )
+                };
+                let staging = directory.as_ref().map(|dir| dir.path().to_path_buf());
                 self.send_configured(
                     field(&params, "sessionId")?,
                     prompt,
                     sink,
                     configuration,
-                    |prompt| std::future::ready(Ok(prompt)),
+                    |prompt| async move {
+                        match staging {
+                            Some(path) => stage_uploads(prompt, &path, uploads).await,
+                            None => Ok(prompt),
+                        }
+                    },
                 )
                 .await?;
                 Ok(Value::Null)
@@ -928,6 +1119,21 @@ impl AgentRuntime {
                 .await?;
                 Ok(Value::Null)
             }
+            "session/archive" | "session/unarchive" | "session/delete" => {
+                let action = match method {
+                    "session/archive" => HistoryAction::Archive,
+                    "session/unarchive" => HistoryAction::Unarchive,
+                    _ => HistoryAction::Delete,
+                };
+                self.mutate_owned_history(
+                    field(&params, "applicationId")?,
+                    serde_json::from_value(params["provider"].clone())?,
+                    field(&params, "providerSessionId")?,
+                    action,
+                )
+                .await?;
+                Ok(Value::Null)
+            }
             "session/close" => {
                 self.close_session(field(&params, "sessionId")?).await?;
                 Ok(Value::Null)
@@ -938,5 +1144,124 @@ impl AgentRuntime {
             }
             _ => Err(AgentError::Unsupported(format!("Method {method}"))),
         }
+    }
+}
+
+/// Lossless uploads are separate from legacy host-defined references.
+#[derive(Deserialize)]
+struct FileUpload {
+    name: String,
+    data: String,
+}
+
+fn file_uploads(params: &Value) -> Result<Vec<FileUpload>> {
+    let mut uploads = Vec::new();
+    let mut encoded_size = 0;
+    const MAX_ENCODED: usize = (7 * 1024 * 1024 / 3 + 1) * 4 + 32 * 4;
+    for reference in params["references"].as_array().into_iter().flatten() {
+        if reference["encoding"] != "base64" {
+            continue;
+        }
+        let upload: FileUpload = serde_json::from_value(reference.clone())?;
+        encoded_size += upload.data.len();
+        if encoded_size > MAX_ENCODED || uploads.len() >= 32 {
+            return Err(AgentError::msg(
+                "A message can attach up to 32 files totaling 7 MiB",
+            ));
+        }
+        uploads.push(upload);
+    }
+    Ok(uploads)
+}
+
+async fn stage_uploads(
+    mut prompt: Prompt,
+    directory: &std::path::Path,
+    uploads: Vec<FileUpload>,
+) -> Result<Prompt> {
+    const MAX_BYTES: usize = 7 * 1024 * 1024;
+    let mut bytes_received = 0;
+    let mut staged = Vec::new();
+    for (index, upload) in uploads.into_iter().enumerate() {
+        let bytes = STANDARD
+            .decode(&upload.data)
+            .map_err(|_| AgentError::msg("Invalid attachment encoding"))?;
+        bytes_received += bytes.len();
+        if bytes_received > MAX_BYTES {
+            return Err(AgentError::msg("Attachments exceed 7 MiB"));
+        }
+
+        // The client supplies a display name only. The host assigns every path.
+        let extension = upload
+            .name
+            .rsplit_once('.')
+            .map(|(_, suffix)| suffix)
+            .filter(|suffix| {
+                !suffix.is_empty()
+                    && suffix.len() <= 12
+                    && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        let mut path = directory.join(format!("upload-{}", index + 1));
+        if let Some(extension) = extension {
+            path.set_extension(extension);
+        }
+        tokio::fs::write(&path, &bytes).await?;
+        let path = path.to_string_lossy().into_owned();
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            prompt.images.push(PromptImage {
+                name: upload.name,
+                path,
+                data: upload.data,
+            });
+        } else {
+            staged.push(format!("- {} at {}", json!(upload.name), json!(path)));
+        }
+    }
+    if !staged.is_empty() {
+        prompt
+            .text
+            .push_str("\n\nUser attachments (available for this turn):\n");
+        prompt.text.push_str(&staged.join("\n"));
+    }
+    Ok(prompt)
+}
+
+#[cfg(test)]
+mod file_upload_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stages_original_document_bytes_and_detects_png_without_using_client_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let document = b"PK\x03\x04\x00\xff";
+        let png = b"\x89PNG\r\n\x1a\nunchanged";
+        let uploads = file_uploads(&json!({
+            "references": [
+                {"name":"../payload.docx", "data":STANDARD.encode(document),"encoding":"base64"},
+                {"name":"example.png", "data":STANDARD.encode(png),"encoding":"base64"},
+                {"name":"legacy-ref", "data":"ignored"}
+            ]
+        }))
+        .unwrap();
+        let prompt = stage_uploads(
+            Prompt {
+                text: "Read these".into(),
+                turn_id: "turn".into(),
+                images: Vec::new(),
+            },
+            directory.path(),
+            uploads,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(directory.path().join("upload-1.docx")).unwrap(),
+            document
+        );
+        assert!(prompt.text.contains("upload-1.docx"));
+        assert_eq!(prompt.images.len(), 1);
+        assert_eq!(std::fs::read(&prompt.images[0].path).unwrap(), png);
+        assert_eq!(STANDARD.decode(&prompt.images[0].data).unwrap(), png);
     }
 }

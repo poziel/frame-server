@@ -4,7 +4,7 @@ import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from frame_claude_agent import Bridge, Session
+from frame_claude_agent import Bridge, Session, fork_through, transcript_boundary
 
 
 def message(name, **fields):
@@ -54,6 +54,35 @@ SDK = SimpleNamespace(ClaudeSDKClient=FakeClient,
 
 
 class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    def test_fork_boundary_survives_remapped_ids_and_rejects_wrong_prefix(self):
+        source = Session("source", ".")
+        before = [SimpleNamespace(type="user", uuid="1", message={"content": "first"}),
+                  SimpleNamespace(type="assistant", uuid="2", message={"content": "answer"})]
+        after = before + [SimpleNamespace(type="user", uuid="3", message={"content": "later"})]
+        cloned = [SimpleNamespace(type=msg.type, uuid="fork-" + msg.uuid, message=msg.message)
+                  for msg in before]
+        def fork(session, directory, up_to_message_id):
+            self.assertEqual((session, directory, up_to_message_id), ("source", ".", "2"))
+            return SimpleNamespace(session_id="cloned")
+
+        sdk = SimpleNamespace(
+            get_session_messages=lambda session, **_: after if session == "source" else cloned,
+            fork_session=fork,
+        )
+        boundary = transcript_boundary(before)
+        self.assertEqual(fork_through(sdk, source, boundary), "cloned")
+        cloned[1].message = {"content": "wrong"}
+        with self.assertRaisesRegex(ValueError, "did not confirm"):
+            fork_through(sdk, source, boundary)
+
+    async def test_ephemeral_skips_claude_transcripts_and_prompt_history(self):
+        info = await self.bridge.create({"cwd": ".", "ephemeral": True, "appToolsOnly": True})
+        options = self.bridge.sessions[info["id"]].client.options
+        self.assertEqual(options.extra_args, {"strict-mcp-config": None, "no-session-persistence": None})
+        self.assertEqual(options.env["CLAUDE_CODE_SKIP_PROMPT_HISTORY"], "1")
+        with self.assertRaisesRegex(ValueError, "cannot be resumed"):
+            await self.bridge.create({"cwd": ".", "ephemeral": True, "resumeId": "old"})
+
     async def test_permission_modes_are_opt_in_and_confirmed_by_the_sdk(self):
         self.assertIsNone(await self.bridge.dispatch("session/permissions", {"sessionId": self.s.id}))
         info = await self.bridge.create({"cwd": ".", "enablePermissionModes": True})
@@ -100,6 +129,12 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_effort_reaches_the_sdk_options(self):
         info = await self.bridge.create({"cwd": ".", "model": "sonnet", "effort": "high"})
         self.assertEqual(self.bridge.sessions[info["id"]].client.options.effort, "high")
+
+    async def test_catalog_discovery_leaves_no_open_session(self):
+        previous = set(self.bridge.sessions)
+        models = await self.bridge.dispatch("models/discover", {"cwd": "."})
+        self.assertEqual([model["value"] for model in models], ["artist"])
+        self.assertEqual(set(self.bridge.sessions), previous)
 
     async def test_models_come_from_connected_sdk_initialization(self):
         result = await self.bridge.dispatch("models/list", {"sessionId": self.info["id"]})

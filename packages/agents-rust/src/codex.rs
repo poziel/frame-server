@@ -22,6 +22,8 @@ pub struct CodexConnector {
     turns: Mutex<HashMap<String, String>>,
     cancelled: Mutex<HashSet<String>>,
     no_escalation: Mutex<HashSet<String>>,
+    ephemeral_threads: Mutex<HashSet<String>>,
+    session_models: Mutex<HashMap<String, String>>,
     disposed: AtomicBool,
 }
 impl CodexConnector {
@@ -33,6 +35,8 @@ impl CodexConnector {
             turns: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
             no_escalation: Mutex::new(HashSet::new()),
+            ephemeral_threads: Mutex::new(HashSet::new()),
+            session_models: Mutex::new(HashMap::new()),
             disposed: AtomicBool::new(false),
         }
     }
@@ -42,7 +46,7 @@ impl CodexConnector {
         }
         self.rpc.get_or_try_init(|| async {
             let rpc = RpcClient::spawn(&self.config, "codex", &["app-server"]).await?;
-            if let Err(error) = rpc.request("initialize", json!({"clientInfo":{"name":"frame_agents","title":"Frame agents","version":"0.1.0"}})).await { let _ = rpc.shutdown().await; return Err(error); }
+            if let Err(error) = rpc.request("initialize", json!({"clientInfo":{"name":"frame_agents","title":"Frame agents","version":"0.1.0"},"capabilities":{"experimentalApi":true}})).await { let _ = rpc.shutdown().await; return Err(error); }
             rpc.notify("initialized", json!({})).await?; Ok(rpc)
         }).await
     }
@@ -343,6 +347,23 @@ impl AgentConnector for CodexConnector {
         effort: Option<&str>,
         permission: Option<&str>,
     ) -> Result<SessionInfo> {
+        self.create_with_history_mode(options, effort, permission, false, None)
+            .await
+    }
+    fn supports_ephemeral_sessions(&self) -> bool {
+        true
+    }
+    fn supports_turn_forks(&self) -> bool {
+        true
+    }
+    async fn create_with_history_mode(
+        &self,
+        options: SessionOptions,
+        effort: Option<&str>,
+        permission: Option<&str>,
+        ephemeral: bool,
+        fork: Option<(&str, &str)>,
+    ) -> Result<SessionInfo> {
         if effort.is_some()
             || permission.is_some_and(|id| {
                 !self
@@ -387,25 +408,88 @@ impl AgentConnector for CodexConnector {
         if let Some(prompt) = options.system_prompt {
             params["developerInstructions"] = prompt.into();
         }
-        let method = if let Some(id) = options.resume_id {
+        let method = if let Some((thread, turn)) = fork {
+            params["threadId"] = json!(thread);
+            params["lastTurnId"] = json!(turn);
+            params["deferGoalContinuation"] = json!(true);
+            "thread/fork"
+        } else if let Some(id) = options.resume_id {
             params["threadId"] = id.into();
             params["excludeTurns"] = true.into();
             "thread/resume"
         } else {
+            if ephemeral {
+                params["ephemeral"] = json!(true);
+            }
             "thread/start"
         };
         let result = rpc.request(method, params).await?;
         let id = result["thread"]["id"]
             .as_str()
             .ok_or_else(|| AgentError::msg("Codex omitted thread ID"))?;
+        if ephemeral && result["thread"]["ephemeral"] != true {
+            let _ = rpc
+                .request("thread/unsubscribe", json!({"threadId":id}))
+                .await;
+            return Err(AgentError::msg("Codex did not confirm an ephemeral thread"));
+        }
+        if let Some((_, turn)) = fork {
+            let hydrated = result["thread"]["turns"]
+                .as_array()
+                .and_then(|turns| turns.last())
+                .and_then(|item| item["id"].as_str());
+            let listing = if hydrated.is_none() {
+                rpc.request("thread/turns/list", json!({"threadId":id,"limit":1}))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let boundary = hydrated.or_else(|| {
+                listing
+                    .as_ref()
+                    .and_then(|page| page["data"][0]["id"].as_str())
+            });
+            if boundary != Some(turn) {
+                let _ = rpc
+                    .request("thread/unsubscribe", json!({"threadId":id}))
+                    .await;
+                return Err(AgentError::msg("Codex did not confirm the fork boundary"));
+            }
+        }
+        if ephemeral {
+            self.ephemeral_threads.lock().await.insert(id.to_owned());
+        }
         if never {
             self.no_escalation.lock().await.insert(id.to_owned());
+        }
+        if let Some(model) = result["model"].as_str().filter(|model| !model.is_empty()) {
+            self.session_models
+                .lock()
+                .await
+                .insert(id.into(), model.into());
         }
         Ok(SessionInfo {
             id: id.into(),
             title: result["thread"]["name"].as_str().map(str::to_owned),
             cwd: Some(options.cwd),
         })
+    }
+    async fn default_model(&self, cwd: &str) -> Option<String> {
+        let rpc = self.connection().await.ok()?;
+        let result = rpc
+            .request("config/read", json!({"cwd":cwd,"includeLayers":false}))
+            .await
+            .ok()?;
+        let config = &result["config"];
+        config["models"]["new_thread"]["model"]
+            .as_str()
+            .or_else(|| config["model"].as_str())
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    }
+    async fn resolved_model(&self, session: &str) -> Option<String> {
+        self.session_models.lock().await.get(session).cloned()
     }
     async fn list_models(&self, _session: &str) -> Result<Vec<AgentModel>> {
         Ok(self
@@ -659,6 +743,17 @@ impl AgentConnector for CodexConnector {
                 let completed = mapped
                     .iter()
                     .any(|e| matches!(e, EventKind::Completed { .. }));
+                if completed && params["turn"]["status"] == "completed" {
+                    emit(
+                        &sink,
+                        session,
+                        &prompt.turn_id,
+                        EventKind::Metadata {
+                            name: "providerTurnId".into(),
+                            data: json!(turn),
+                        },
+                    );
+                }
                 for event in mapped {
                     emit(&sink, session, &prompt.turn_id, event);
                 }
@@ -766,12 +861,32 @@ impl AgentConnector for CodexConnector {
         }
         Ok(())
     }
+    async fn mutate_history(&self, session: &str, action: HistoryAction) -> Result<()> {
+        let method = match action {
+            HistoryAction::Archive => "thread/archive",
+            HistoryAction::Unarchive => "thread/unarchive",
+            HistoryAction::Delete => "thread/delete",
+        };
+        self.connection()
+            .await?
+            .request(method, json!({"threadId":session}))
+            .await?;
+        Ok(())
+    }
     async fn close_session(&self, session: &str) -> Result<()> {
         self.no_escalation.lock().await.remove(session);
+        self.session_models.lock().await.remove(session);
+        if self.ephemeral_threads.lock().await.remove(session) {
+            self.connection()
+                .await?
+                .request("thread/unsubscribe", json!({"threadId":session}))
+                .await?;
+        }
         Ok(())
     }
     async fn dispose(&self) -> Result<()> {
         self.disposed.store(true, Ordering::Release);
+        self.session_models.lock().await.clear();
         if let Some(rpc) = self.rpc.get() {
             rpc.shutdown().await?;
         }
@@ -837,6 +952,43 @@ mod control_wire_tests {
             .unwrap();
         connector
     }
+    #[tokio::test]
+    async fn session_modes_require_confirmation_at_the_requested_boundary() {
+        fn options() -> SessionOptions {
+            SessionOptions {
+                cwd: "/work".into(),
+                model: None,
+                system_prompt: None,
+                resume_id: None,
+            }
+        }
+        let valid = connector("valid").await;
+        let ephemeral = valid
+            .create_with_history_mode(options(), None, None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(ephemeral.id, "temporary");
+        valid.close_session(&ephemeral.id).await.unwrap();
+        let fork = valid
+            .create_with_history_mode(options(), None, None, false, Some(("s", "turn-1")))
+            .await
+            .unwrap();
+        assert_eq!(fork.id, "forked");
+        valid.dispose().await.unwrap();
+        let ignored = connector("ignore-ephemeral").await;
+        assert!(ignored
+            .create_with_history_mode(options(), None, None, true, None)
+            .await
+            .is_err());
+        ignored.dispose().await.unwrap();
+        let wrong = connector("wrong-fork").await;
+        assert!(wrong
+            .create_with_history_mode(options(), None, None, false, Some(("s", "turn-1")))
+            .await
+            .is_err());
+        wrong.dispose().await.unwrap();
+    }
+
     #[test]
     fn app_policy_disables_ambient_integrations_and_execution() {
         let config: ConnectorConfig = serde_json::from_value(
@@ -944,6 +1096,8 @@ mod control_wire_tests {
         .await
         .unwrap()
         .unwrap();
+        assert!(matches!(events.recv().await.unwrap().event,
+            EventKind::Metadata {name, data} if name == "providerTurnId" && data == "turn-2"));
         assert!(
             matches!(events.recv().await.unwrap().event,EventKind::Completed{status,..}if status=="complete")
         );
@@ -992,6 +1146,8 @@ mod control_wire_tests {
                 .unwrap()
                 .unwrap()
                 .unwrap();
+            assert!(matches!(events.recv().await.unwrap().event,
+                EventKind::Metadata {name, data} if name == "providerTurnId" && data == "turn-1"));
             assert!(
                 matches!(events.recv().await.unwrap().event,EventKind::Completed{status,..}if status=="complete")
             );
