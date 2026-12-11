@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — 2026-12-11
+
+- Add opt-in Tauri adapters for the terminal and agent engines.
+- Add Node.js and .NET agent hosts alongside the Rust runtime.
+- Expose provider model, effort, speed, and permission choices to host applications.
+- Add workspace-scoped model discovery and native ephemeral sessions and forks
+  for supported providers.
+
 ## 0.1.1 — 2026-10-27
 
 - Refresh the project and crate READMEs with Frame branding, package badges,
