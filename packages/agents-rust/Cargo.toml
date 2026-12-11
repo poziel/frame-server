@@ -1,13 +1,13 @@
 [package]
 links = "frame-agent-connectors"
 name = "frame-agent-connectors"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 description = "Explicit local agent connectors for Frame applications"
 repository = "https://github.com/poziel/frame-server"
 readme = "README.md"
-include = ["build.rs", "permissions/**", "src/**", "python/*.py", "python/requirements.txt", "tests/**", "examples/**", "README.md", "LICENSE"]
+include = ["build.rs", "permissions/default.toml", "src/**", "python/*.py", "python/requirements.txt", "tests/**", "examples/**", "README.md", "LICENSE"]
 
 [lib]
 name = "frame_agent_connectors"

@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "frame-agent-connectors"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "frame-terminal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "portable-pty",
  "serde",

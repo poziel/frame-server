@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 — 2026-12-11
+
+- Exclude generated Tauri permission metadata from source packages so Windows
+  builds can package both crates after testing the optional adapters.
+
 ## 0.2.0 — 2026-12-11
 
 - Add opt-in Tauri adapters for the terminal and agent engines.
